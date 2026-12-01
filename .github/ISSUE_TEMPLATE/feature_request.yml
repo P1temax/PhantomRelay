@@ -1,0 +1,24 @@
+name: Feature Request / New Cloud Provider
+description: Suggest an enhancement or request a new cloud provider integration
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Use Case
+      description: Describe the workflow or limitation you want to solve.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: How should this work (e.g., cloud provider API, UI option, routing mode)?
+    validations:
+      required: true
+  - type: textarea
+    id: extra
+    attributes:
+      label: Additional Context
+      description: Optional screenshots, references, or cloud API docs.

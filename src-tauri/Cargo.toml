@@ -1,0 +1,22 @@
+[package]
+name = "phantomrelay-desktop"
+version = "0.1.0"
+description = "PhantomRelay — 多云弹性代理池与 TUN 透明代理桌面客户端"
+authors = ["PhantomRelay"]
+edition = "2021"
+
+[lib]
+name = "phantomrelay_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[features]
+# Enables Tauri production mode so frontendDist (../web/dist) is embedded and served via tauri://localhost
+custom-protocol = ["tauri/custom-protocol"]

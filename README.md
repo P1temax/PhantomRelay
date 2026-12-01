@@ -1,0 +1,233 @@
+<div align="center">
+
+<img src="web/src/assets/logo.png" alt="PhantomRelay Logo" width="68" />
+
+# PhantomRelay
+
+**Local-First Multi-Cloud Elastic Proxy Pool & Transparent TUN Desktop Platform**
+
+<p>
+  <a href="https://go.dev/"><img src="https://img.shields.io/badge/Go-1.21+-00ADD8?style=flat&logo=go&logoColor=white" height="20" alt="Go" /></a>
+  <a href="https://v2.tauri.app/"><img src="https://img.shields.io/badge/Tauri-v2-FFC131?style=flat&logo=tauri&logoColor=black" height="20" alt="Tauri v2" /></a>
+  <a href="https://react.dev/"><img src="https://img.shields.io/badge/React-19-61DAFB?style=flat&logo=react&logoColor=black" height="20" alt="React 19" /></a>
+  <a href="https://github.com/SagerNet/sing-box"><img src="https://img.shields.io/badge/Core-sing--box-111827?style=flat" height="20" alt="sing-box" /></a>
+  <a href="#cross-platform-builds"><img src="https://img.shields.io/badge/Platform-macOS%20%7C%20Windows%20%7C%20Linux-6366F1?style=flat" height="20" alt="Platform" /></a>
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-10B981?style=flat" height="20" alt="MIT License" /></a>
+</p>
+
+**English** | [简体中文](./README_zh.md)
+
+</div>
+
+---
+
+**PhantomRelay** is a local-first, cross-platform desktop application and standalone single-binary engine for orchestrating **ephemeral multi-cloud proxy pools** (`AWS EC2`, `Tencent Cloud CVM`, `Alibaba Cloud ECS`) powered by an in-memory **`sing-box`** core and **Clash-safe `sing-tun`** transparent proxy.
+
+Built for authorized red-team engagements, penetration testing, high-concurrency scanning, and distributed network research — with **zero SSH bootstrapping**, **5-second Elastic IP hot-swapping**, **automatic `/32` Security Group locking**, and **multi-layer anti-runaway billing safeguards**.
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+  Tools["CLI / Browser / Burp / Nmap / Nuclei"] -->|"HTTP / HTTPS / SOCKS5 (TCP+UDP)<br/>or TUN Virtual NIC"| GW["PhantomRelay Local Gateway<br/>(Custom Host:Port, Hot-Rebind)"]
+  GW --> Sched["Dynamic Scheduler<br/>(rr / hash / sticky / priority / latency / region)"]
+  Sched --> Pool["In-Memory sing-box Outbound Pool<br/>(SS-2022 / VLESS / Trojan / Hysteria2 + smux / UoT)"]
+  Pool -->|"Locked to Local /32 SG"| C1["AWS EC2"]
+  Pool -->|"Locked to Local /32 SG"| C2["Tencent Cloud CVM"]
+  Pool -->|"Locked to Local /32 SG"| C3["Alibaba Cloud ECS"]
+  Rec["Reconciler + Adaptive Rotator + Health Probe + Reaper"] -.->|"Auto-Provision / Make-Before-Break / Drain+EIP Swap / TTL Teardown"| C1 & C2 & C3
+  SQLite[("Local SQLite<br/>AES-256-GCM Credentials + Used Exit IP History")] <--> Rec
+```
+
+### Adaptive Hybrid Scheduled Node Rotation (Constant Pool Size · Zero Service Downtime)
+
+When scheduled rotation is enabled, PhantomRelay periodically refreshes nodes while keeping `DesiredReplicas` constant using **staggered, serial, connection-aware** rotation:
+
+```mermaid
+flowchart TD
+  Tick["Node Reaches NextRotateAt"] --> Serial{"Serial Lock (MaxConcurrent = 1)"}
+  Serial -- Busy --> Defer["Defer to Next Tick (Staggered by Interval / N)"]
+  Serial -- Free --> Decide{"Active Nodes >= 2 & Policy Allows SwapEIP?"}
+
+  Decide -- "Yes · Low-Cost Fast Path (N >= 2)" --> E1["1. Mark Draining & Detach from OutboundPool"]
+  E1 --> E2["2. Drain In-Flight TCP / UDP Flows (up to DrainTimeout)"]
+  E2 --> E3["3. Cloud SwapEIP (auto-converts standard Public IP to EIP) + Probe"]
+  E3 -- Success --> E4["4. Re-Attach to OutboundPool & Schedule Next Rotation"]
+  E3 -- Failed / Quota Hit --> F1
+
+  Decide -- "No · Zero-Gap Path (N = 1 / recreate-vm)" --> F1["1. Surge+1 Provision Replacement VM (Inherits Old Priority Slot)"]
+  F1 --> F2["2. Probe sing-box Readiness & Attach to OutboundPool"]
+  F2 -- Failed --> F3["Clean Up Failed VM & Keep Old Node Serving (Safe Rollback)"]
+  F2 -- Success --> F4["3. Drain Old Node TCP / UDP Flows & Terminate"]
+```
+
+- **Three Hot-Swappable Rotation Modes (Sidebar → **Protocol & Policy**)**:
+  - `auto` (**Adaptive Hybrid, Recommended**): Uses **Drain + EIP Swap** when `active nodes ≥ 2` (zero double-VM overlap cost, 2–5s switch); automatically upgrades to **Make-Before-Break (`Surge+1`)** when `active nodes = 1` or when EIP swap fails/hits quota, guaranteeing zero outage windows.
+  - `swap-eip` (**Swap EIP First**): Lowest-cost IP rotation with automatic fallback to Make-Before-Break on cloud EIP errors.
+  - `recreate-vm` (**Always Recreate VM**): Full Make-Before-Break host replacement on every cycle for complete host-level ephemerality.
+- **Connection Continuity Safeguards**:
+  1. **Full TCP + UDP Graceful Draining**: HTTP/HTTPS/SOCKS5 TCP, SOCKS5 UDP, and TUN TCP/UDP sessions are all tracked in per-node `ActiveConns`. Draining nodes stop accepting new flows and wait for active short-lived connections to finish naturally (only long-lived flows exceeding `RotationDrainTimeoutSec` are closed for client reconnect).
+  2. **Dial-Phase Failover Retry**: If `DialTCP` fails before any bytes are written to the client (e.g. racing with a rotation boundary), the gateway automatically retries once on another healthy node.
+  3. **Priority Slot Inheritance & Reaper Safety**: Replacement VMs inherit the retiring node's `Priority` to minimize `dst-ip-hash`/`priority` churn; `Reconciler` respects temporary `Surge` nodes to avoid premature scale-down, and `Reaper` skips `Draining` nodes.
+
+---
+
+## Key Features
+
+### Multi-Cloud Orchestration (Pure-Go OpenAPI, Zero Heavy SDKs)
+- **Supported Cloud Providers**:
+  - **AWS EC2** (SigV4, `STS GetCallerIdentity` check, canonical Ubuntu 22.04 AMI auto-resolution, Spot `DryRun` preflight + live USD price, VPC EIP hot-swap, auto `/32` Security Group)
+  - **Tencent Cloud CVM** (TC3-HMAC-SHA256, real-time balance check, auto Zone/InstanceType/Ubuntu image/VPC/Subnet/SG resolution, Spot `DryRun` preflight + quota inspection, EIP hot-swap)
+  - **Alibaba Cloud ECS** (RPC v1.0, balance check, Spot stock & balance preflight, native `AutoReleaseTime`, EIP hot-swap)
+- **Zero-Config Region & Spot Discovery**:
+  - One-click **Fetch Available Regions** using AK/SK with interactive region tag selection.
+  - **Automatic Zero-Cost Spot Eligibility Preflight** triggered whenever you enable **Prefer Spot Instances** — verifies real quota, balance thresholds, and stock before spending a cent.
+- **Zero-SSH Cloud-Init Bootstrapping**: Automatically injects kernel tuning (`sysctl`), installs `sing-box` with multi-mirror fallback, configures ephemeral credentials/TLS certs, and starts a systemd service + dead-man TTL watchdog.
+
+### Mixed Proxy Gateway & Transparent TUN
+- **Single-Port Mixed Gateway (TCP + UDP)**: Automatically detects `HTTP`, `HTTPS CONNECT`, `SOCKS5 TCP CONNECT`, and `SOCKS5 UDP ASSOCIATE` (RFC 1928) on one customizable `Host:Port` (`127.0.0.1` local-only or `0.0.0.0` LAN-shared) with **zero-downtime hot-rebind**.
+- **Per-Connection Routing Directives via Proxy Username**: Override scheduling mode per tool without touching global settings:
+
+| Proxy URI Example | Routing Mode | Best For |
+| --- | --- | --- |
+| `http://rr:<token>@127.0.0.1:1080` | **Round-Robin** | Rotate exit IP on every new connection (Nuclei, ffuf, crawlers) |
+| `socks5://hash:<token>@127.0.0.1:1080` | **Dst-IP Consistent Hash** | Pin each target IP to one exit node (Nmap, Naabu, UDP scans) |
+| `http://sticky-burp:<token>@127.0.0.1:1080` | **Sticky Session (15m)** | Keep consistent IP for cookies/auth sessions (Burp Suite, browser) |
+| `socks5://priority:<token>@127.0.0.1:1080` | **Drag-and-Drop Priority** | Fill top-priority node up to 80% cap, then overflow |
+| `socks5://latency:<token>@127.0.0.1:1080` | **Lowest RTT** | Interactive browsing and latency-sensitive operations |
+| `socks5://region-tokyo:<token>@127.0.0.1:1080` | **Region / Provider Filter** | Route traffic only through matching regions or providers |
+| `socks5://node-<name>:<token>@127.0.0.1:1080` | **Direct Node Pin** | Pin traffic to a specific cloud instance |
+
+- **In-Memory `sing-box` Backbone**: Supports **Shadowsocks-2022** (`2022-blake3-aes-128-gcm`), **VLESS + TLS**, **Trojan + TLS**, and **Hysteria2**, with **`sing-mux` (`smux`)** multiplexing and **UDP-over-TCP (UoT)** encapsulation.
+- **Clash-Safe Transparent TUN**: Built-in `sing-tun` + gVisor userspace TCP/IP stack that injects narrow target-CIDR routes (`Auto-Detect Physical NIC` to bypass Clash/VPN TUN) with one-click native privilege elevation (`osascript` on macOS, `pkexec` on Linux, UAC on Windows).
+
+### Security, Audit & Cost Safeguards
+- **Automatic `/32` Security Group Whitelisting**: Continuously monitors your local egress IP and locks cloud Security Groups strictly to `<Your-IP>/32` (automatically whitelists both direct & split-tunnel egress IPs for overseas AWS regions).
+- **Local AES-256-GCM Vault**: All cloud AK/SK credentials are encrypted at rest in `~/.phantomrelay/phantomrelay.db` using a local master key.
+- **Live Traffic Audit & Exit IP History**:
+  - **Live Traffic**: Zero-disk live capture of connection metadata, TLS SNI, HTTP requests, and latency, with WebSocket latest-frame coalescing and background-visibility throttling (eliminates fast-forward list bursts when waking from tray).
+  - **Exit IP History**: Persists every assigned exit IP in SQLite with provider, region, instance ID, status, and traffic counters — featuring multi-dimensional filtering (**keyword / provider / region / status / time range: 1h, today, 24h, 7d**) and **checkbox multi-select / select-all** deduplicated bulk copy.
+- **Three-Layer Anti-Runaway Billing & Zero-Leak EIP Protection**:
+  1. Cloud-native TTL tags (`expire-at`) / `AutoReleaseTime` + in-VM dead-man watchdog.
+  2. Background **Reaper** sweeps orphaned or expired tagged instances (`managed-by=phantomrelay`) with a 3-minute new-instance grace period and `Draining` protection; instance teardown and EIP swaps automatically discover attached EIPs and **poll until async unbinding completes before releasing**, eliminating idle EIP billing leaks on Tencent Cloud / Aliyun / AWS.
+  3. Restart recovery automatically resumes interrupted `checking` / `booting` nodes (with a 6-minute stuck-node watchdog), and direct **Audit Instances** & **Emergency Destroy** buttons sit right on the Node Pool toolbar for instant cleanup.
+- **Polished Cross-Platform Desktop & Background UX**: Native Tauri v2 desktop app with macOS unified Overlay titlebar, **9-page flat grouped sidebar navigation** (Core / Traffic & Audit / Config & Provision), **close-to-background tray persistence** (closing the window hides it without stopping the proxy core), monochrome menu bar icon (**left-click to show main window / right-click for "Show Main Window" & "Quit"**), Dock reopen support, system-following Dark/Light theme, and English / Chinese i18n.
+
+---
+
+## Cloud IAM Permissions
+
+Use least-privilege sub-accounts (IAM / CAM / RAM) when adding cloud credentials:
+
+| Cloud Provider | Recommended Policy / Permissions | Notes |
+| --- | --- | --- |
+| **AWS EC2** | `AmazonEC2FullAccess` | `sts:GetCallerIdentity` is enabled by default for all IAM users. Auto-resolves Ubuntu 22.04 AMI, default VPC/Subnet, and `phantomrelay-auto-sg`. |
+| **Tencent Cloud** | `QcloudCVMFullAccess` + `QcloudVPCFullAccess` + `QcloudFinanceBillReadOnlyAccess` (+ `finance:trade` for postpaid/balance) | Auto-resolves Zone, cheapest sellable InstanceType, Ubuntu 22.04 image, Subnet, and `phantomrelay-auto-sg`. Spot requires non-zero Spot quota. |
+| **Alibaba Cloud** | `AliyunECSFullAccess` + `AliyunVPCFullAccess` + `AliyunBSSReadOnlyAccess` (optional, for balance) | Requires ≥ ¥100 CNY balance for PostPaid/Spot ECS creation. |
+
+---
+
+## Quick Start
+
+### Prerequisites
+- **Go** `1.21+`
+- **Node.js** `20+` & `npm`
+- **Rust** (`cargo`) — only required for building the Tauri desktop app
+
+### Option 1: Standalone Single Binary (Embedded Web UI)
+
+```bash
+# Build frontend + zero-CGO standalone binary
+make build
+
+# Run (Web UI: http://127.0.0.1:8080, Mixed Proxy: 127.0.0.1:1080)
+./bin/phantomrelay
+
+# Custom ports, data directory, or headless mode
+./bin/phantomrelay --ui 127.0.0.1:8080 --gateway 0.0.0.0:1080 --data ~/.phantomrelay --no-browser
+
+# Enable TUN transparent proxy (requires root/Administrator)
+sudo ./bin/phantomrelay --tun
+```
+
+### Option 2: Native macOS Desktop App (`.app` / `.dmg`)
+
+```bash
+# Build React UI, Go core sidecar, Rust Tauri v2 binary, and codesigned dist/PhantomRelay.app
+make macos-app
+
+# Launch the desktop app
+open dist/PhantomRelay.app
+```
+
+### Cross-Platform Builds
+
+```bash
+# Cross-compile standalone Go core binaries for macOS / Linux / Windows (amd64 & arm64)
+make build-all
+# Output: dist/binaries/phantomrelay-core-*
+```
+
+Multi-platform native desktop installers (`.dmg`, `.msi`, `.AppImage`, `.deb`) are automated via GitHub Actions in [`.github/workflows/build-desktop.yml`](./.github/workflows/build-desktop.yml). Trigger by pushing a tag (`git tag v0.1.0 && git push --tags`) or running the workflow manually.
+
+---
+
+## Usage Examples
+
+```bash
+# 1. Rotate exit IP per request (HTTP Proxy)
+curl -x http://rr:<GATEWAY_TOKEN>@127.0.0.1:1080 https://myip.ipip.net/s
+
+# 2. Target-IP consistent hashing (SOCKS5 Proxy)
+curl --socks5-hostname hash:<GATEWAY_TOKEN>@127.0.0.1:1080 https://myip.ipip.net/s
+
+# 3. Nuclei with per-request IP rotation
+nuclei -l targets.txt -proxy http://rr:<GATEWAY_TOKEN>@127.0.0.1:1080
+
+# 4. Docker / OrbStack containers via host gateway (bind gateway to 0.0.0.0:1080 in Protocol & Policy first)
+docker run --rm -e HTTP_PROXY="http://host.docker.internal:1080" \
+  -e HTTPS_PROXY="http://host.docker.internal:1080" \
+  curlimages/curl -s https://myip.ipip.net/s
+
+# 5. Headless CLI / REST API automation (scale, list nodes, emergency destroy)
+curl -X POST http://127.0.0.1:8080/api/v1/pool/scale -d '{"desired_replicas":5}'
+curl http://127.0.0.1:8080/api/v1/nodes
+curl -X POST http://127.0.0.1:8080/api/v1/pool/emergency-destroy
+
+# 6. Run unit & integration tests
+make test
+```
+
+> If **Gateway Token Auth** is disabled (default for `127.0.0.1`), you can omit `<GATEWAY_TOKEN>` (e.g., `curl -x http://127.0.0.1:1080 ...`). Enable Token Auth in **Protocol & Policy** whenever binding to `0.0.0.0`. For chained HTTP capture proxies such as `go-mitmproxy` inside containers, prefer `http://host.docker.internal:1080` as the upstream URL.
+
+---
+
+## Roadmap
+
+- [ ] **Keyboard-Driven Terminal UI (TUI)** powered by Bubble Tea + Lip Gloss compiled into the same single binary, supporting both standalone `--tui` and `--tui --attach` modes for headless Linux servers and SSH workflows.
+
+---
+
+## Tech Stack
+
+- **Core Engine**: Go (`sing-box`, `sing-tun` + `gVisor`, `chi`, `gorilla/websocket`, `modernc.org/sqlite`)
+- **Desktop Shell**: Tauri v2 (Rust)
+- **Frontend**: React 19, TypeScript, Vite 6, Tailwind CSS v4, Radix UI, Framer Motion (`motion/react`), Lucide Icons, `dnd-kit`, Zustand
+
+---
+
+## Contributing & Security
+
+- Contributions are welcome! See [CONTRIBUTING.md](./CONTRIBUTING.md) for local setup and adding new cloud providers.
+- To report security issues responsibly, please see [SECURITY.md](./SECURITY.md).
+
+## License
+
+Released under the [MIT License](./LICENSE).
+
+## Legal Disclaimer
+
+> **PhantomRelay is strictly intended for authorized red-team exercises, penetration testing with explicit written consent, and legitimate network research.**
+> Users are solely responsible for complying with applicable laws, target authorization scopes, and cloud provider Terms of Service. The authors assume no liability for misuse or unintended cloud billing.

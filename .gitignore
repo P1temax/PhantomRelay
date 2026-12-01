@@ -1,0 +1,31 @@
+# macOS & OS files
+.DS_Store
+Thumbs.db
+
+# Go build outputs
+bin/
+dist/
+*.exe
+*.test
+*.out
+
+# Frontend dependencies & build outputs
+web/node_modules/
+web/dist/
+
+# Tauri / Rust build outputs & sidecar binaries
+src-tauri/target/
+src-tauri/binaries/
+src-tauri/gen/schemas/
+
+# Local runtime state & secrets (never commit!)
+*.db
+*.db-wal
+*.db-shm
+master.key
+*.key
+*.pem
+*.log
+.phantomrelay/
+.env
+.env.*

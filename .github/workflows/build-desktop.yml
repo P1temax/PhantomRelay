@@ -1,0 +1,138 @@
+name: Release Multi-Platform Desktop & Binaries
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-tauri:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-14
+            goos: darwin
+            goarch: arm64
+            triple: aarch64-apple-darwin
+            ext: ""
+          - platform: macos-14
+            goos: darwin
+            goarch: amd64
+            triple: x86_64-apple-darwin
+            ext: ""
+          - platform: ubuntu-22.04
+            goos: linux
+            goarch: amd64
+            triple: x86_64-unknown-linux-gnu
+            ext: ""
+          - platform: ubuntu-24.04-arm
+            goos: linux
+            goarch: arm64
+            triple: aarch64-unknown-linux-gnu
+            ext: ""
+          - platform: windows-latest
+            goos: windows
+            goarch: amd64
+            triple: x86_64-pc-windows-msvc
+            ext: ".exe"
+
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.triple }}
+
+      - name: Install Linux Tauri Dependencies
+        if: matrix.goos == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+
+      - name: Build React Frontend
+        working-directory: web
+        run: |
+          npm ci
+          npm run build
+
+      - name: Run Go Tests
+        if: matrix.goos != 'darwin' || matrix.goarch == 'arm64'
+        run: CGO_ENABLED=0 go test -tags "with_gvisor,with_quic" ./...
+
+      - name: Build Go Core Sidecar (${{ matrix.goos }}/${{ matrix.goarch }})
+        shell: bash
+        run: |
+          mkdir -p src-tauri/binaries dist/standalone
+          CGO_ENABLED=0 GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }} \
+            go build -tags "with_gvisor,with_quic" -trimpath -ldflags="-s -w" \
+            -o "src-tauri/binaries/phantomrelay-core-${{ matrix.triple }}${{ matrix.ext }}" ./cmd/phantomrelay
+          cp "src-tauri/binaries/phantomrelay-core-${{ matrix.triple }}${{ matrix.ext }}" \
+            "dist/standalone/phantomrelay-${{ matrix.goos }}-${{ matrix.goarch }}${{ matrix.ext }}"
+
+      - name: Build Tauri Desktop Bundle
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          projectPath: .
+          args: --target ${{ matrix.triple }}
+          tagName: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}
+          releaseName: 'PhantomRelay __VERSION__'
+          releaseBody: 'See the assets below to download PhantomRelay for macOS, Windows, or Linux.'
+          releaseDraft: false
+          prerelease: false
+
+      - name: Upload Desktop & Standalone Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: phantomrelay-${{ matrix.triple }}
+          path: |
+            dist/standalone/*
+            src-tauri/target/${{ matrix.triple }}/release/bundle/dmg/*.dmg
+            src-tauri/target/${{ matrix.triple }}/release/bundle/msi/*.msi
+            src-tauri/target/${{ matrix.triple }}/release/bundle/nsis/*.exe
+            src-tauri/target/${{ matrix.triple }}/release/bundle/deb/*.deb
+            src-tauri/target/${{ matrix.triple }}/release/bundle/rpm/*.rpm
+            src-tauri/target/${{ matrix.triple }}/release/bundle/appimage/*.AppImage
+          if-no-files-found: ignore
+
+  attach-standalone-binaries:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build-tauri
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download All Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Collect Standalone Binaries
+        run: |
+          mkdir -p release-files
+          find artifacts -type f -name 'phantomrelay-*' -exec cp {} release-files/ \;
+          ls -lh release-files/
+
+      - name: Attach Standalone Binaries to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-files/*
+          fail_on_unmatched_files: false

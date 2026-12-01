@@ -1,0 +1,144 @@
+package cloud
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	"phantomrelay/internal/model"
+	"phantomrelay/internal/provision"
+)
+
+type ProvisionRequest struct {
+	Account       model.CloudAccount
+	NodeName      string
+	Region        string
+	Protocol      model.ProtocolType
+	ListenPort    int
+	Credential    string
+	Multiplex     bool
+	UoT           bool
+	MirrorURL     string
+	LocalPublicIP string
+	AutoReleaseAt time.Time
+	PoolName      string
+}
+
+type ProvisionResult struct {
+	InstanceID      string
+	EIPAllocationID string
+	PublicIP        string
+	DialHost        string
+	ListenPort      int
+	Region          string
+	IsSpot          bool
+}
+
+type ManagedInstance struct {
+	InstanceID string
+	EIPID      string
+	PublicIP   string
+	Region     string
+	Status     string
+	CreatedAt  time.Time
+	ExpireAt   time.Time
+	PoolName   string
+}
+
+type AccountCheckResult struct {
+	OK              bool             `json:"ok"`
+	Provider        string           `json:"provider"`
+	Message         string           `json:"message"`
+	Currency        string           `json:"currency,omitempty"`
+	AvailableAmount *float64         `json:"available_amount,omitempty"`
+	CashAmount      *float64         `json:"cash_amount,omitempty"`
+	FreezeAmount    *float64         `json:"freeze_amount,omitempty"`
+	RegionsCount    int              `json:"regions_count,omitempty"`
+	BalanceWarning  string           `json:"balance_warning,omitempty"`
+	SpotCheck       *SpotCheckResult `json:"spot_check,omitempty"`
+}
+
+type SpotCheckResult struct {
+	Supported      bool     `json:"supported"`
+	Region         string   `json:"region"`
+	InstanceType   string   `json:"instance_type,omitempty"`
+	SpotPrice      *float64 `json:"spot_price,omitempty"`
+	Currency       string   `json:"currency,omitempty"`
+	TotalQuota     *int     `json:"total_quota,omitempty"`
+	UsedQuota      *int     `json:"used_quota,omitempty"`
+	RemainingQuota *int     `json:"remaining_quota,omitempty"`
+	Message        string   `json:"message"`
+	Reason         string   `json:"reason,omitempty"`
+}
+
+// AccountChecker is an optional interface implemented by cloud providers
+// to verify AK/SK credentials and query account balance.
+type AccountChecker interface {
+	CheckAccount(ctx context.Context, acc model.CloudAccount) (*AccountCheckResult, error)
+}
+
+// SpotChecker is an optional interface implemented by cloud providers
+// to perform a zero-cost preflight check on whether Spot instances can be launched.
+type SpotChecker interface {
+	CheckSpotEligibility(ctx context.Context, acc model.CloudAccount, region string) (*SpotCheckResult, error)
+}
+
+type RegionInfo struct {
+	ID         string `json:"id"`
+	Name       string `json:"name"`
+	MainlandCN bool   `json:"mainland_cn"`
+}
+
+// RegionLister is an optional interface implemented by cloud providers
+// to dynamically query available regions using AK/SK.
+type RegionLister interface {
+	ListRegions(ctx context.Context, acc model.CloudAccount) ([]RegionInfo, error)
+}
+
+// Provider defines the unified multi-cloud orchestration interface.
+type Provider interface {
+	Type() model.ProviderType
+	CreateInstance(ctx context.Context, req ProvisionRequest) (*ProvisionResult, error)
+	DestroyInstance(ctx context.Context, acc model.CloudAccount, region, instanceID, eipID string) error
+	SwapEIP(ctx context.Context, acc model.CloudAccount, node model.Node) (newIP, newEIPID string, newPort int, err error)
+	RenewLease(ctx context.Context, acc model.CloudAccount, region, instanceID string, newReleaseAt time.Time) error
+	SyncSecurityGroup(ctx context.Context, acc model.CloudAccount, region, oldIP, newIP string) error
+	ListManagedInstances(ctx context.Context, acc model.CloudAccount) ([]ManagedInstance, error)
+}
+
+type Registry struct {
+	providers map[model.ProviderType]Provider
+}
+
+func NewRegistry(providers ...Provider) *Registry {
+	m := make(map[model.ProviderType]Provider, len(providers))
+	for _, p := range providers {
+		m[p.Type()] = p
+	}
+	return &Registry{providers: m}
+}
+
+func (r *Registry) Get(t model.ProviderType) (Provider, error) {
+	p, ok := r.providers[t]
+	if !ok {
+		return nil, fmt.Errorf("cloud provider %q not registered", t)
+	}
+	return p, nil
+}
+
+func BuildUserData(req ProvisionRequest) (string, error) {
+	ttlMin := int(time.Until(req.AutoReleaseAt).Minutes())
+	if ttlMin < 15 {
+		ttlMin = 120
+	}
+	return provision.RenderCloudInit(provision.NodeBootstrapParams{
+		NodeName:         req.NodeName,
+		Protocol:         req.Protocol,
+		ListenPort:       req.ListenPort,
+		Credential:       req.Credential,
+		MultiplexEnabled: req.Multiplex,
+		UoTEnabled:       req.UoT,
+		MirrorURL:        req.MirrorURL,
+		TTLMinutes:       ttlMin,
+	})
+}
