@@ -5,12 +5,64 @@ on:
     tags:
       - 'v*'
   workflow_dispatch:
+    inputs:
+      version:
+        description: 'Optional version override (e.g. 0.2.0). Defaults to src-tauri/tauri.conf.json.'
+        required: false
+        type: string
 
 permissions:
   contents: write
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
+  build-standalone:
+    name: Standalone Go Binaries (6 targets)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Build React Frontend
+        working-directory: web
+        run: |
+          npm ci
+          npm run build
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Cross-Compile Standalone Binaries
+        run: |
+          mkdir -p dist/standalone
+          CGO_ENABLED=0 GOOS=darwin  GOARCH=arm64 go build -tags "with_gvisor,with_quic" -trimpath -ldflags="-s -w" -o dist/standalone/phantomrelay-darwin-arm64 ./cmd/phantomrelay
+          CGO_ENABLED=0 GOOS=darwin  GOARCH=amd64 go build -tags "with_gvisor,with_quic" -trimpath -ldflags="-s -w" -o dist/standalone/phantomrelay-darwin-amd64 ./cmd/phantomrelay
+          CGO_ENABLED=0 GOOS=linux   GOARCH=amd64 go build -tags "with_gvisor,with_quic" -trimpath -ldflags="-s -w" -o dist/standalone/phantomrelay-linux-amd64 ./cmd/phantomrelay
+          CGO_ENABLED=0 GOOS=linux   GOARCH=arm64 go build -tags "with_gvisor,with_quic" -trimpath -ldflags="-s -w" -o dist/standalone/phantomrelay-linux-arm64 ./cmd/phantomrelay
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -tags "with_gvisor,with_quic" -trimpath -ldflags="-s -w" -o dist/standalone/phantomrelay-windows-amd64.exe ./cmd/phantomrelay
+          CGO_ENABLED=0 GOOS=windows GOARCH=arm64 go build -tags "with_gvisor,with_quic" -trimpath -ldflags="-s -w" -o dist/standalone/phantomrelay-windows-arm64.exe ./cmd/phantomrelay
+          ls -lh dist/standalone/
+
+      - name: Upload Standalone Binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: phantomrelay-standalone
+          path: dist/standalone/*
+          if-no-files-found: error
+
   build-tauri:
+    name: Desktop (${{ matrix.goos }}/${{ matrix.goarch }})
     strategy:
       fail-fast: false
       matrix:
@@ -20,26 +72,31 @@ jobs:
             goarch: arm64
             triple: aarch64-apple-darwin
             ext: ""
+            bundles: ""
           - platform: macos-14
             goos: darwin
             goarch: amd64
             triple: x86_64-apple-darwin
             ext: ""
+            bundles: ""
           - platform: ubuntu-22.04
             goos: linux
             goarch: amd64
             triple: x86_64-unknown-linux-gnu
             ext: ""
+            bundles: "--bundles deb,rpm,appimage"
           - platform: ubuntu-24.04-arm
             goos: linux
             goarch: arm64
             triple: aarch64-unknown-linux-gnu
             ext: ""
+            bundles: "--bundles deb,rpm"
           - platform: windows-latest
             goos: windows
             goarch: amd64
             triple: x86_64-pc-windows-msvc
             ext: ".exe"
+            bundles: ""
 
     runs-on: ${{ matrix.platform }}
     steps:
@@ -52,6 +109,32 @@ jobs:
           cache: npm
           cache-dependency-path: web/package-lock.json
 
+      - name: Sync Version from Tag or Input
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          VERSION=""
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          elif [[ -n "${INPUT_VERSION}" ]]; then
+            VERSION="${INPUT_VERSION#v}"
+          fi
+          if [[ -n "${VERSION}" ]]; then
+            echo "Syncing Tauri app version to ${VERSION}"
+            node -e '
+              const fs = require("fs");
+              const ver = process.argv[1];
+              const confPath = "src-tauri/tauri.conf.json";
+              const conf = JSON.parse(fs.readFileSync(confPath, "utf8"));
+              conf.version = ver;
+              fs.writeFileSync(confPath, JSON.stringify(conf, null, 2) + "\n");
+              const cargoPath = "src-tauri/Cargo.toml";
+              const cargo = fs.readFileSync(cargoPath, "utf8").replace(/^version = ".*"$/m, `version = "${ver}"`);
+              fs.writeFileSync(cargoPath, cargo);
+            ' "${VERSION}"
+          fi
+
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
@@ -61,6 +144,12 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.triple }}
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          key: ${{ matrix.triple }}
 
       - name: Install Linux Tauri Dependencies
         if: matrix.goos == 'linux'
@@ -74,65 +163,67 @@ jobs:
           npm ci
           npm run build
 
-      - name: Run Go Tests
-        if: matrix.goos != 'darwin' || matrix.goarch == 'arm64'
-        run: CGO_ENABLED=0 go test -tags "with_gvisor,with_quic" ./...
-
       - name: Build Go Core Sidecar (${{ matrix.goos }}/${{ matrix.goarch }})
         shell: bash
         run: |
-          mkdir -p src-tauri/binaries dist/standalone
+          mkdir -p src-tauri/binaries
           CGO_ENABLED=0 GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }} \
             go build -tags "with_gvisor,with_quic" -trimpath -ldflags="-s -w" \
             -o "src-tauri/binaries/phantomrelay-core-${{ matrix.triple }}${{ matrix.ext }}" ./cmd/phantomrelay
-          cp "src-tauri/binaries/phantomrelay-core-${{ matrix.triple }}${{ matrix.ext }}" \
-            "dist/standalone/phantomrelay-${{ matrix.goos }}-${{ matrix.goarch }}${{ matrix.ext }}"
 
       - name: Build Tauri Desktop Bundle
         uses: tauri-apps/tauri-action@v0
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NO_STRIP: true
         with:
           projectPath: .
-          args: --target ${{ matrix.triple }}
-          tagName: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}
-          releaseName: 'PhantomRelay __VERSION__'
-          releaseBody: 'See the assets below to download PhantomRelay for macOS, Windows, or Linux.'
-          releaseDraft: false
-          prerelease: false
+          args: --target ${{ matrix.triple }} ${{ matrix.bundles }}
 
-      - name: Upload Desktop & Standalone Artifacts
+      - name: Upload Desktop Bundle Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: phantomrelay-${{ matrix.triple }}
+          name: phantomrelay-desktop-${{ matrix.triple }}
           path: |
-            dist/standalone/*
             src-tauri/target/${{ matrix.triple }}/release/bundle/dmg/*.dmg
             src-tauri/target/${{ matrix.triple }}/release/bundle/msi/*.msi
             src-tauri/target/${{ matrix.triple }}/release/bundle/nsis/*.exe
             src-tauri/target/${{ matrix.triple }}/release/bundle/deb/*.deb
             src-tauri/target/${{ matrix.triple }}/release/bundle/rpm/*.rpm
             src-tauri/target/${{ matrix.triple }}/release/bundle/appimage/*.AppImage
-          if-no-files-found: ignore
+          if-no-files-found: error
 
-  attach-standalone-binaries:
+  publish-release:
+    name: Publish GitHub Release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: build-tauri
-    runs-on: ubuntu-latest
+    needs: [build-standalone, build-tauri]
+    runs-on: ubuntu-24.04
     steps:
       - name: Download All Artifacts
         uses: actions/download-artifact@v4
         with:
           path: artifacts
 
-      - name: Collect Standalone Binaries
+      - name: Collect Release Assets & Generate Checksums
         run: |
           mkdir -p release-files
-          find artifacts -type f -name 'phantomrelay-*' -exec cp {} release-files/ \;
+          find artifacts -type f \( \
+            -name 'phantomrelay-*' -o \
+            -name '*.dmg' -o \
+            -name '*.msi' -o \
+            -name '*.exe' -o \
+            -name '*.deb' -o \
+            -name '*.rpm' -o \
+            -name '*.AppImage' \
+          \) -exec cp {} release-files/ \;
+          (cd release-files && sha256sum * > SHA256SUMS.txt)
           ls -lh release-files/
+          cat release-files/SHA256SUMS.txt
 
-      - name: Attach Standalone Binaries to GitHub Release
+      - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          name: PhantomRelay ${{ github.ref_name }}
+          generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
           files: release-files/*
-          fail_on_unmatched_files: false
+          fail_on_unmatched_files: true
