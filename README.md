@@ -15,7 +15,7 @@
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-10B981?style=flat" height="20" alt="MIT License" /></a>
 </p>
 
-**English** | [简体中文](./README_zh.md)
+**English** | [简体中文](./README_zh.md) | [繁體中文](./README_zh-TW.md) | [日本語](./README_ja.md) | [한국어](./README_ko.md)
 
 </div>
 
@@ -113,7 +113,11 @@ flowchart TD
   1. Cloud-native TTL tags (`expire-at`) / `AutoReleaseTime` + in-VM dead-man watchdog.
   2. Background **Reaper** sweeps orphaned or expired tagged instances (`managed-by=phantomrelay`) with a 3-minute new-instance grace period and `Draining` protection; instance teardown and EIP swaps automatically discover attached EIPs and **poll until async unbinding completes before releasing**, eliminating idle EIP billing leaks on Tencent Cloud / Aliyun / AWS.
   3. Restart recovery automatically resumes interrupted `checking` / `booting` nodes (with a 6-minute stuck-node watchdog), and direct **Audit Instances** & **Emergency Destroy** buttons sit right on the Node Pool toolbar for instant cleanup.
-- **Polished Cross-Platform Desktop & Background UX**: Native Tauri v2 desktop app with macOS unified Overlay titlebar, **9-page flat grouped sidebar navigation** (Core / Traffic & Audit / Config & Provision), **close-to-background tray persistence** (closing the window hides it without stopping the proxy core), monochrome menu bar icon (**left-click to show main window / right-click for "Show Main Window" & "Quit"**), Dock reopen support, system-following Dark/Light theme, and English / Chinese i18n.
+- **Billing & Multi-Cloud Cost Ledger (Live Cloud Pricing + Official Bill Sync)**:
+  - **Auto-Quoted Live Instance Pricing**: Automatically queries cloud pricing APIs when provisioning nodes — Aliyun ECS `DescribePrice`, Tencent Cloud CVM `InquiryPriceRunInstances` (compute + per-GB traffic), and AWS EC2 `DescribeSpotPriceHistory` — tagging records as `LIVE` (with automatic fallback to account config estimates).
+  - **On-Demand Official Cloud Bills & Balances**: Manually sync real-time account balances and month-to-date official bills from **Aliyun BSS** (`QueryAccountBalance` / `QueryAccountBill`), **Tencent Cloud Billing** (`DescribeAccountBalance` / `DescribeBillSummaryByProduct`), and **AWS Cost Explorer** (`GetCostAndUsage`, on-demand only to avoid per-request API fees).
+  - **Budget Caps & CSV Export**: Track real-time hourly burn rate, 7/14/30-day compute + traffic trends, daily/monthly budget alerts, provider breakdowns, and one-click CSV ledger export.
+- **Polished Cross-Platform Desktop & Background UX**: Native Tauri v2 desktop app with macOS unified Overlay titlebar, **10-page flat grouped sidebar navigation** (Core / Traffic & Audit / Config & Provision), **close-to-background tray persistence** (closing the window hides it without stopping the proxy core), monochrome menu bar icon (**left-click to show main window / right-click for "Show Main Window" & "Quit"**), Dock reopen support, system-following Dark/Light theme, and **5-language i18n (`English` / `简体中文` / `繁體中文` / `日本語` / `한국어`)**.
 
 ---
 
@@ -123,7 +127,7 @@ Use least-privilege sub-accounts (IAM / CAM / RAM) when adding cloud credentials
 
 | Cloud Provider | Recommended Policy / Permissions | Notes |
 | --- | --- | --- |
-| **AWS EC2** | `AmazonEC2FullAccess` | `sts:GetCallerIdentity` is enabled by default for all IAM users. Auto-resolves Ubuntu 22.04 AMI, default VPC/Subnet, and `phantomrelay-auto-sg`. |
+| **AWS EC2** | `AmazonEC2FullAccess` (+ `ce:GetCostAndUsage` optional for official bill sync) | `sts:GetCallerIdentity` is enabled by default for all IAM users. Auto-resolves Ubuntu 22.04 AMI, default VPC/Subnet, and `phantomrelay-auto-sg`. |
 | **Tencent Cloud** | `QcloudCVMFullAccess` + `QcloudVPCFullAccess` + `QcloudFinanceBillReadOnlyAccess` (+ `finance:trade` for postpaid/balance) | Auto-resolves Zone, cheapest sellable InstanceType, Ubuntu 22.04 image, Subnet, and `phantomrelay-auto-sg`. Spot requires non-zero Spot quota. |
 | **Alibaba Cloud** | `AliyunECSFullAccess` + `AliyunVPCFullAccess` + `AliyunBSSReadOnlyAccess` (optional, for balance) | Requires ≥ ¥100 CNY balance for PostPaid/Spot ECS creation. |
 
@@ -204,12 +208,6 @@ make test
 
 ---
 
-## Roadmap
-
-- [ ] **Keyboard-Driven Terminal UI (TUI)** powered by Bubble Tea + Lip Gloss compiled into the same single binary, supporting both standalone `--tui` and `--tui --attach` modes for headless Linux servers and SSH workflows.
-
----
-
 ## Tech Stack
 
 - **Core Engine**: Go (`sing-box`, `sing-tun` + `gVisor`, `chi`, `gorilla/websocket`, `modernc.org/sqlite`)
@@ -217,11 +215,6 @@ make test
 - **Frontend**: React 19, TypeScript, Vite 6, Tailwind CSS v4, Radix UI, Framer Motion (`motion/react`), Lucide Icons, `dnd-kit`, Zustand
 
 ---
-
-## Contributing & Security
-
-- Contributions are welcome! See [CONTRIBUTING.md](./CONTRIBUTING.md) for local setup and adding new cloud providers.
-- To report security issues responsibly, please see [SECURITY.md](./SECURITY.md).
 
 ## License
 

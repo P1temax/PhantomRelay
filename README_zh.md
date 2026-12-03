@@ -15,7 +15,7 @@
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-10B981?style=flat" height="20" alt="MIT License" /></a>
 </p>
 
-[English](./README.md) | **简体中文**
+[English](./README.md) | **简体中文** | [繁體中文](./README_zh-TW.md) | [日本語](./README_ja.md) | [한국어](./README_ko.md)
 
 </div>
 
@@ -113,7 +113,11 @@ flowchart TD
   1. 下单写入云端 `expire-at` 标签 / `AutoReleaseTime` 定时释放 + 机内超时自毁看门狗；
   2. 后台 **Reaper** 定期巡检并回收孤儿/过期托管实例（带 3 分钟新机保护期与 `Draining` 节点防误杀）；销毁实例与换 IP 时自动反查名下 EIP 并**轮询等待异步解绑完成后彻底释放**，杜绝腾讯云/阿里云/AWS 闲置 EIP 残留扣费；
   3. 进程重启自动接管恢复未就绪节点（内置 6 分钟启动/探活卡死看门狗自动清理补位）；节点池顶部工具栏常驻 **「实例巡检」** 与 **「紧急销毁」** 按钮，随时一键停损清场。
-- **原生桌面与后台常驻体验**：Tauri v2 原生桌面客户端，支持 macOS 一体化沉浸式标题栏、**9 页平铺直达左侧导航栏**（核心 / 流量与审计 / 配置与编排分组）、**点击关闭按钮隐藏后台常驻不退进程**、状态栏单色图标**左键直接唤回主窗口 / 右键弹出「显示主窗口」「退出」菜单**、点击 Dock 图标唤回、跟随系统深浅主题切换及中英双语。
+- **计费统计与多云官方账单同步（实时询价 + 官方对账）**：
+  - **建机自动拉取云端实时单价**：创建节点时自动调用各云厂商询价接口——阿里云 ECS `DescribePrice`、腾讯云 CVM `InquiryPriceRunInstances`（同步获取实时算力与按流量单价）、AWS EC2 `DescribeSpotPriceHistory`——账单记录自动标记「云端实价」（接口不可用时自动平滑回退账号配置估算）。
+  - **按需同步云厂商官方账单与余额**：一键同步**阿里云 BSS**（`QueryAccountBalance` / `QueryAccountBill`）、**腾讯云 Billing**（`DescribeAccountBalance` / `DescribeBillSummaryByProduct`）与 **AWS Cost Explorer**（`GetCostAndUsage`，仅手动触发，不自动轮询避免按次扣费）的实时可用余额与本月官方出账金额。
+  - **预算告警与 CSV 导出**：实时展示小时费率、7/14/30 天算力+流量成本趋势图、日/月预算进度与超限告警、按云厂商汇总及一键导出 CSV 明细账单。
+- **原生桌面与后台常驻体验**：Tauri v2 原生桌面客户端，支持 macOS 一体化沉浸式标题栏、**10 页平铺直达左侧导航栏**（核心 / 流量与审计 / 配置与编排分组）、**点击关闭按钮隐藏后台常驻不退进程**、状态栏单色图标**左键直接唤回主窗口 / 右键弹出「显示主窗口」「退出」菜单**、点击 Dock 图标唤回、跟随系统深浅主题切换及**五国语言（简体中文 / 繁體中文 / English / 日本語 / 한국어）**。
 
 ---
 
@@ -123,7 +127,7 @@ flowchart TD
 
 | 云厂商 | 推荐授权策略 | 说明 |
 | --- | --- | --- |
-| **AWS EC2** | `AmazonEC2FullAccess` | `sts:GetCallerIdentity` 所有 IAM 用户默认自带；镜像、默认 VPC/子网、安全组均可留空自动托管。 |
+| **AWS EC2** | `AmazonEC2FullAccess`（同步官方月账单另需 `ce:GetCostAndUsage`） | `sts:GetCallerIdentity` 所有 IAM 用户默认自带；镜像、默认 VPC/子网、安全组均可留空自动托管。 |
 | **腾讯云 CVM** | `QcloudCVMFullAccess` + `QcloudVPCFullAccess` + `QcloudFinanceBillReadOnlyAccess`（按量建机/查余额另需 `finance:trade`） | 自动匹配可用区、最低价可售机型、Ubuntu 22.04 镜像、默认子网与 `phantomrelay-auto-sg`。 |
 | **阿里云 ECS** | `AliyunECSFullAccess` + `AliyunVPCFullAccess` + `AliyunBSSReadOnlyAccess`（查余额可选） | 阿里云开通按量/抢占式 ECS 通常需账户可用余额 ≥ ¥100。 |
 
@@ -204,12 +208,6 @@ make test
 
 ---
 
-## 路线图（Roadmap）
-
-- [ ] **全键盘 TUI 终端控制台**（基于 Bubble Tea + Lip Gloss，编译进同一单文件二进制，支持 `--tui` 自托管与 `--tui --attach` 挂载至运行中引擎，适配无头 Linux 服务器与 SSH 远程运维）。
-
----
-
 ## 技术栈
 
 - **核心引擎**：Go（`sing-box`、`sing-tun` + `gVisor`、`chi`、`gorilla/websocket`、`modernc.org/sqlite`）
@@ -217,11 +215,6 @@ make test
 - **前端界面**：React 19、TypeScript、Vite 6、Tailwind CSS v4、Radix UI、Motion (`motion/react`)、Lucide Icons、`dnd-kit`、Zustand
 
 ---
-
-## 参与贡献与安全反馈
-
-- 欢迎提交 PR 或新增云厂商适配，详见 [CONTRIBUTING.md](./CONTRIBUTING.md)。
-- 若发现安全漏洞，请勿在公开 Issue 披露，详见 [SECURITY.md](./SECURITY.md)。
 
 ## 开源协议
 

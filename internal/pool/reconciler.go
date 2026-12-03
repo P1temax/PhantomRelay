@@ -202,12 +202,14 @@ func (m *Manager) restoreExistingNodes() {
 	if err != nil {
 		return
 	}
+	cfg, _ := m.store.GetPoolConfig()
 	for _, n := range nodes {
 		// Local-sim nodes do not survive process restarts; mark destroyed so Reconciler spins fresh ones cleanly.
 		if n.Provider == model.ProviderLocalSim {
 			n.Status = model.StatusDestroyed
 			_ = m.store.UpsertNode(n)
 			_ = m.store.FinishIPRecord(n, n.PublicIP, "released", "进程重启释放", n.TotalConns, n.BytesTx, n.BytesRx)
+			_ = m.store.FinishBillingRecord(n.ID, time.Now(), n.BytesTx, n.BytesRx, "finished", "进程重启释放")
 			continue
 		}
 		switch n.Status {
@@ -218,6 +220,8 @@ func (m *Manager) restoreExistingNodes() {
 				_ = m.store.UpsertNode(n)
 			} else {
 				_ = m.store.RecordIPStart(n, "重启恢复")
+				nodeCopy := n
+				go m.startBillingForNode(context.Background(), nodeCopy, "", cfg)
 			}
 		case model.StatusChecking, model.StatusBooting:
 			if n.PublicIP != "" && n.ListenPort > 0 {
@@ -527,6 +531,7 @@ func (m *Manager) provisionNodeWithPriority(ctx context.Context, cfg model.PoolC
 	node.Region = res.Region
 	node.Status = model.StatusChecking
 	_ = m.store.UpsertNode(node)
+	m.startBillingForNode(ctx, node, acc.Name, cfg)
 	m.Emit("info", "cloud", nodeID, fmt.Sprintf("云主机已创建 [%s | %s:%d | 地域: %s | 白名单: %s/32]，等待 cloud-init 启动 sing-box...", node.InstanceID, node.PublicIP, node.ListenPort, node.Region, m.LocalPublicIP()))
 
 	// Register sing-box Outbound into gateway memory pool & verify connectivity
@@ -652,6 +657,7 @@ func (m *Manager) SwapNodeIP(ctx context.Context, nodeID string, isBanTriggered 
 			}
 			_ = m.store.UpsertNode(*target)
 			_ = m.store.RecordIPStart(*target, newNote)
+			_ = m.store.UpdateBillingRecordIP(target.ID, newIP)
 			m.Emit("success", "cloud", nodeID, fmt.Sprintf("节点 %s EIP 热替换完成: %s -> %s (0 中断热插拔)", target.Name, oldIP, newIP))
 			return target, nil
 		}
@@ -731,6 +737,7 @@ func (m *Manager) TerminateNodeWithDrain(ctx context.Context, nodeID, reason str
 		ipStatus = "banned"
 	}
 	_ = m.store.FinishIPRecord(*target, target.PublicIP, ipStatus, reason, finalConns, finalTx, finalRx)
+	_ = m.store.FinishBillingRecord(target.ID, time.Now(), finalTx, finalRx, "finished", reason)
 	m.Emit("success", "reconciler", nodeID, fmt.Sprintf("节点 %s (%s) 已彻底销毁并释放资源", target.Name, target.PublicIP))
 	return nil
 }
@@ -934,6 +941,12 @@ func (m *Manager) Snapshot() model.DashboardSnapshot {
 
 	activeConns, totalReqs, totalUDP, bytesTx, bytesRx, rps, recentConns := m.gw.Metrics()
 
+	var todayCost, totalCost float64
+	if bSum, err := m.BillingSummary(1, 1); err == nil {
+		todayCost = bSum.TodayCostCNY
+		totalCost = bSum.TotalCostCNY
+	}
+
 	return model.DashboardSnapshot{
 		Timestamp:           time.Now(),
 		PoolConfig:          cfg,
@@ -949,6 +962,8 @@ func (m *Manager) Snapshot() model.DashboardSnapshot {
 		LocalPublicIP:       m.LocalPublicIP(),
 		GatewayListenAddr:   m.gw.ListenAddr(),
 		EstimatedHourlyCost: estHourlyCost,
+		TodayCostCNY:        todayCost,
+		TotalCostCNY:        totalCost,
 		UptimeSec:           m.UptimeSeconds(),
 		RecentConnections:   recentConns,
 		RecentEvents:        events,

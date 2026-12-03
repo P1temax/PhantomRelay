@@ -96,6 +96,9 @@ export interface PoolConfig {
   dial_timeout_sec: number
   udp_timeout_sec: number
   singbox_mirror_url: string
+  budget_daily_cny?: number
+  budget_monthly_cny?: number
+  traffic_price_cny_per_gb?: number
   updated_at?: string
 }
 
@@ -179,6 +182,8 @@ export interface DashboardSnapshot {
   local_public_ip: string
   gateway_listen_addr: string
   estimated_hourly_cost_cny: number
+  today_cost_cny?: number
+  total_cost_cny?: number
   uptime_sec: number
   recent_connections: ConnectionRecord[]
   recent_events: AuditEvent[]
@@ -257,4 +262,94 @@ export interface IPHistoryRecord {
   bytes_tx: number
   bytes_rx: number
   note?: string
+}
+
+export interface BillingRecord {
+  id: number
+  node_id: string
+  node_name: string
+  account_id: string
+  account_name: string
+  provider: ProviderType
+  region: string
+  instance_id: string
+  public_ip: string
+  is_spot: boolean
+  hourly_cost_cny: number
+  traffic_price_cny_per_gb: number
+  price_source?: string
+  started_at: string
+  ended_at?: string
+  duration_sec: number
+  bytes_tx: number
+  bytes_rx: number
+  compute_cost_cny: number
+  traffic_cost_cny: number
+  total_cost_cny: number
+  status: 'running' | 'finished' | 'failed' | string
+  end_reason?: string
+}
+
+export interface BillingProviderBreakdown {
+  provider: ProviderType
+  node_count: number
+  active_count: number
+  duration_sec: number
+  bytes_tx: number
+  bytes_rx: number
+  compute_cost_cny: number
+  traffic_cost_cny: number
+  total_cost_cny: number
+}
+
+export interface BillingDailyPoint {
+  date: string
+  compute_cost_cny: number
+  traffic_cost_cny: number
+  total_cost_cny: number
+  node_count: number
+  bytes_total: number
+}
+
+export interface BillingSummary {
+  currency: string
+  current_hourly_rate_cny: number
+  projected_daily_cny: number
+  projected_monthly_cny: number
+  today_cost_cny: number
+  month_cost_cny: number
+  total_cost_cny: number
+  total_compute_cost_cny: number
+  total_traffic_cost_cny: number
+  total_bytes_tx: number
+  total_bytes_rx: number
+  total_duration_sec: number
+  active_nodes: number
+  total_records: number
+  budget_daily_cny: number
+  budget_monthly_cny: number
+  traffic_price_cny_per_gb: number
+  daily_budget_exceeded: boolean
+  monthly_budget_exceeded: boolean
+  by_provider: BillingProviderBreakdown[]
+  daily_series: BillingDailyPoint[]
+  cloud_bills?: CloudBillSnapshot[]
+  records: BillingRecord[]
+}
+
+export interface CloudBillSnapshot {
+  account_id: string
+  account_name: string
+  provider: ProviderType
+  currency: string
+  available_balance?: number
+  cash_balance?: number
+  freeze_amount?: number
+  billing_cycle: string
+  month_official_cost: number
+  month_official_cost_cny: number
+  today_official_cost_cny: number
+  source: string
+  synced_at: string
+  error?: string
 }

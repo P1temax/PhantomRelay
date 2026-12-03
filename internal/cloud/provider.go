@@ -95,6 +95,31 @@ type RegionLister interface {
 	ListRegions(ctx context.Context, acc model.CloudAccount) ([]RegionInfo, error)
 }
 
+// InstancePriceQuote holds a live per-hour compute (and optional per-GB traffic) quote
+// returned by a cloud provider's pricing API.
+type InstancePriceQuote struct {
+	HourlyPriceCNY       float64 `json:"hourly_price_cny"`
+	OriginalPrice        float64 `json:"original_price"`
+	Currency             string  `json:"currency"`
+	TrafficPriceCNYPerGB float64 `json:"traffic_price_cny_per_gb,omitempty"`
+	Source               string  `json:"source"`
+}
+
+// PriceQuoter is an optional interface implemented by cloud providers to fetch
+// live instance & traffic pricing at node creation time.
+type PriceQuoter interface {
+	QuoteInstancePrice(ctx context.Context, acc model.CloudAccount, region string, isSpot bool) (*InstancePriceQuote, error)
+}
+
+// BillingFetcher is an optional interface implemented by cloud providers to fetch
+// real-time account balance and official monthly billing totals.
+type BillingFetcher interface {
+	FetchCloudBilling(ctx context.Context, acc model.CloudAccount, billingCycle string) (*model.CloudBillSnapshot, error)
+}
+
+// DefaultUSDToCNY is used to normalize USD-denominated AWS quotes/bills into CNY.
+const DefaultUSDToCNY = 7.25
+
 // Provider defines the unified multi-cloud orchestration interface.
 type Provider interface {
 	Type() model.ProviderType

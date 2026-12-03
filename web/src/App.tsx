@@ -16,10 +16,12 @@ import logoImg from '@/assets/logo.png'
 import { isTauriRuntime } from '@/lib/env'
 import { useI18n, usePhantomRelayStore } from '@/store/usePhantomRelayStore'
 import type { LanguageMode } from '@/lib/i18n'
+import { shortLabelFor } from '@/lib/locales'
 import { SidebarPanel } from '@/components/SidebarPanel'
 import { NodePoolView } from '@/components/NodePoolView'
 import { TunPanelView } from '@/components/TunPanelView'
 import { LiveAuditView } from '@/components/LiveAuditView'
+import { BillingView } from '@/components/BillingView'
 import { ProbeLabView } from '@/components/ProbeLabView'
 import {
   AccountsPageView,
@@ -62,10 +64,13 @@ export function App() {
   const langOptions: { value: LanguageMode; label: string }[] = [
     {
       value: 'system',
-      label: `${t.app.langFollowSystem} (${resolvedLanguage === 'zh' ? '中文' : 'EN'})`,
+      label: `${t.app.langFollowSystem} (${shortLabelFor(resolvedLanguage)})`,
     },
     { value: 'zh', label: t.app.langZh },
+    { value: 'zh-TW', label: t.app.langZhTW },
     { value: 'en', label: t.app.langEn },
+    { value: 'ja', label: t.app.langJa },
+    { value: 'ko', label: t.app.langKo },
   ]
 
   const cfg = snapshot?.pool_config
@@ -167,11 +172,7 @@ export function App() {
               >
                 <Languages className="h-3.5 w-3.5" />
                 <span className="font-mono text-[10px]">
-                  {language === 'system'
-                    ? t.app.langAutoShort
-                    : language === 'zh'
-                      ? '中文'
-                      : 'EN'}
+                  {language === 'system' ? t.app.langAutoShort : shortLabelFor(resolvedLanguage)}
                 </span>
               </Button>
             </DropdownMenu.Trigger>
@@ -243,6 +244,7 @@ export function App() {
                 {activeTab === 'audit' && <LiveAuditView mode="traffic" />}
                 {activeTab === 'ip-history' && <LiveAuditView mode="ips" />}
                 {activeTab === 'events' && <LiveAuditView mode="events" />}
+                {activeTab === 'billing' && <BillingView />}
                 {activeTab === 'accounts' && <AccountsPageView />}
                 {activeTab === 'policy' && <PolicySettingsView />}
                 {activeTab === 'templates' && <TemplatesPageView />}

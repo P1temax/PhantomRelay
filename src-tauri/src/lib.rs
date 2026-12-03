@@ -110,7 +110,7 @@ fn wait_sidecar_ready(child: &mut Child) {
     let Ok(addr) = SIDECAR_UI_ADDR.parse::<SocketAddr>() else {
         return;
     };
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
         if TcpStream::connect_timeout(&addr, Duration::from_millis(80)).is_ok() {
             return;

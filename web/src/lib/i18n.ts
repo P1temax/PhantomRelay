@@ -1,5 +1,10 @@
-export type LanguageMode = 'system' | 'zh' | 'en'
-export type ResolvedLanguage = 'zh' | 'en'
+import { localeTagFor } from './locales'
+import { zhTWTranslations } from './locale_zhTW'
+import { jaTranslations } from './locale_ja'
+import { koTranslations } from './locale_ko'
+
+export type LanguageMode = 'system' | 'zh' | 'zh-TW' | 'en' | 'ja' | 'ko'
+export type ResolvedLanguage = 'zh' | 'zh-TW' | 'en' | 'ja' | 'ko'
 
 export const LANGUAGE_STORAGE_KEY = 'phantomrelay-language'
 
@@ -12,7 +17,17 @@ export function getSystemLanguage(): ResolvedLanguage {
   for (const lang of candidates) {
     if (!lang) continue
     const lower = lang.toLowerCase()
+    if (
+      lower.startsWith('zh-tw') ||
+      lower.startsWith('zh-hk') ||
+      lower.startsWith('zh-mo') ||
+      lower.includes('hant')
+    ) {
+      return 'zh-TW'
+    }
     if (lower.startsWith('zh')) return 'zh'
+    if (lower.startsWith('ja')) return 'ja'
+    if (lower.startsWith('ko')) return 'ko'
     if (lower.startsWith('en')) return 'en'
   }
   return 'en'
@@ -21,7 +36,16 @@ export function getSystemLanguage(): ResolvedLanguage {
 export function readStoredLanguage(): LanguageMode {
   if (typeof window === 'undefined') return 'system'
   const raw = window.localStorage.getItem(LANGUAGE_STORAGE_KEY)
-  if (raw === 'zh' || raw === 'en' || raw === 'system') return raw
+  if (
+    raw === 'zh' ||
+    raw === 'zh-TW' ||
+    raw === 'en' ||
+    raw === 'ja' ||
+    raw === 'ko' ||
+    raw === 'system'
+  ) {
+    return raw
+  }
   return 'system'
 }
 
@@ -31,8 +55,8 @@ export function resolveLanguage(mode: LanguageMode): ResolvedLanguage {
 
 export function applyLanguageToDOM(lang: ResolvedLanguage) {
   if (typeof document === 'undefined') return
-  document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'
-  document.title = translations[lang].app.windowTitle
+  document.documentElement.lang = localeTagFor(lang)
+  document.title = getMessages(lang).app.windowTitle
 }
 
 export const translations = {
@@ -50,7 +74,10 @@ export const translations = {
       langTooltip: '切换显示语言',
       langFollowSystem: '跟随系统',
       langZh: '简体中文',
+      langZhTW: '繁體中文',
       langEn: 'English',
+      langJa: '日本語',
+      langKo: '한국어',
       langAutoShort: '自动',
       gatewayMenuTitle: '复制代理入口',
       drawerExpand: '日志控制台',
@@ -69,6 +96,7 @@ export const translations = {
       audit: { label: '实时流量', desc: '实时连接与 SNI 审计' },
       'ip-history': { label: '历史出口 IP', desc: '已用 IP 持久化记录' },
       events: { label: '编排日志', desc: '调度与换血事件流' },
+      billing: { label: '计费统计', desc: '算力与流量成本账单' },
       lab: { label: '连通测试', desc: 'TCP / UDP / HTTP' },
       accounts: { label: '多云账号', desc: '云厂商凭证与配额' },
       policy: { label: '协议与风控', desc: '隧道 · 轮换 · 网关' },
@@ -486,7 +514,10 @@ export const translations = {
       langTooltip: 'Switch display language',
       langFollowSystem: 'Follow System',
       langZh: '简体中文',
+      langZhTW: '繁體中文',
       langEn: 'English',
+      langJa: '日本語',
+      langKo: '한국어',
       langAutoShort: 'Auto',
       gatewayMenuTitle: 'Copy Proxy URI',
       drawerExpand: 'Console',
@@ -505,6 +536,7 @@ export const translations = {
       audit: { label: 'Live Traffic', desc: 'Live flows & SNI sniff' },
       'ip-history': { label: 'Exit IP History', desc: 'Persisted exit IPs' },
       events: { label: 'Audit Events', desc: 'Reconciler & rotation logs' },
+      billing: { label: 'Billing & Cost', desc: 'Compute & traffic cost ledger' },
       lab: { label: 'Probe Lab', desc: 'TCP / UDP / HTTP' },
       accounts: { label: 'Cloud Accounts', desc: 'Credentials & quotas' },
       policy: { label: 'Protocol & Policy', desc: 'Tunnel · Rotation · Gateway' },
@@ -915,5 +947,16 @@ export const translations = {
 export type Translations = (typeof translations)['zh']
 
 export function getMessages(lang: ResolvedLanguage): Translations {
-  return translations[lang]
+  switch (lang) {
+    case 'zh':
+      return translations.zh
+    case 'zh-TW':
+      return zhTWTranslations
+    case 'ja':
+      return jaTranslations
+    case 'ko':
+      return koTranslations
+    default:
+      return translations.en
+  }
 }

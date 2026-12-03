@@ -1,5 +1,7 @@
 import { type ClassValue, clsx } from 'clsx'
 import { twMerge } from 'tailwind-merge'
+import type { ResolvedLanguage } from './i18n'
+import { localeTagFor } from './locales'
 
 export function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs))
@@ -28,16 +30,16 @@ export function formatTTLRemaining(isoDate: string, expiredLabel = '到期'): st
   return `${remMins}m`
 }
 
-export function formatTimeShort(isoDate: string, lang: 'zh' | 'en' = 'zh'): string {
+export function formatTimeShort(isoDate: string, lang: ResolvedLanguage = 'zh'): string {
   if (!isoDate) return '--:--:--'
   const d = new Date(isoDate)
-  return d.toLocaleTimeString(lang === 'zh' ? 'zh-CN' : 'en-US', { hour12: false })
+  return d.toLocaleTimeString(localeTagFor(lang), { hour12: false })
 }
 
-export function formatDateTimeShort(isoDate: string, lang: 'zh' | 'en' = 'zh'): string {
+export function formatDateTimeShort(isoDate: string, lang: ResolvedLanguage = 'zh'): string {
   if (!isoDate) return '--'
   const d = new Date(isoDate)
-  return d.toLocaleString(lang === 'zh' ? 'zh-CN' : 'en-US', {
+  return d.toLocaleString(localeTagFor(lang), {
     month: '2-digit',
     day: '2-digit',
     hour: '2-digit',

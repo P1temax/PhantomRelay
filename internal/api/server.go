@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"encoding/csv"
 	"encoding/json"
 	"fmt"
 	"io/fs"
@@ -141,6 +142,13 @@ func (s *Server) Handler() http.Handler {
 		r.Get("/ip-history", s.handleListIPHistory)
 		r.Delete("/ip-history/{id}", s.handleDeleteIPHistory)
 		r.Post("/ip-history/clear", s.handleClearIPHistory)
+
+		// Billing & cost statistics (SQLite persisted + live counters + cloud sync)
+		r.Get("/billing/summary", s.handleBillingSummary)
+		r.Put("/billing/budget", s.handleUpdateBillingBudget)
+		r.Post("/billing/clear", s.handleClearBillingHistory)
+		r.Post("/billing/sync-cloud", s.handleSyncCloudBilling)
+		r.Get("/billing/export", s.handleExportBillingCSV)
 
 		// TUN transparent virtual NIC control
 		r.Get("/tun/status", s.handleGetTUNStatus)
@@ -680,6 +688,132 @@ func (s *Server) handleClearIPHistory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleBillingSummary(w http.ResponseWriter, r *http.Request) {
+	days := 14
+	limit := 200
+	if v := r.URL.Query().Get("days"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			days = n
+		}
+	}
+	if v := r.URL.Query().Get("limit"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			limit = n
+		}
+	}
+	summary, err := s.manager.BillingSummary(days, limit)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, summary)
+}
+
+func (s *Server) handleUpdateBillingBudget(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		BudgetDailyCNY       *float64 `json:"budget_daily_cny"`
+		BudgetMonthlyCNY     *float64 `json:"budget_monthly_cny"`
+		TrafficPriceCNYPerGB *float64 `json:"traffic_price_cny_per_gb"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	cfg, err := s.store.GetPoolConfig()
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	if body.BudgetDailyCNY != nil && *body.BudgetDailyCNY >= 0 {
+		cfg.BudgetDailyCNY = *body.BudgetDailyCNY
+	}
+	if body.BudgetMonthlyCNY != nil && *body.BudgetMonthlyCNY >= 0 {
+		cfg.BudgetMonthlyCNY = *body.BudgetMonthlyCNY
+	}
+	if body.TrafficPriceCNYPerGB != nil && *body.TrafficPriceCNYPerGB >= 0 {
+		cfg.TrafficPriceCNYPerGB = *body.TrafficPriceCNYPerGB
+	}
+	if err := s.store.SavePoolConfig(cfg); err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	s.manager.Emit("info", "billing", "", fmt.Sprintf("已更新计费预算: 日预算 ¥%.2f / 月预算 ¥%.2f / 流量单价 ¥%.2f/GB", cfg.BudgetDailyCNY, cfg.BudgetMonthlyCNY, cfg.TrafficPriceCNYPerGB))
+	summary, err := s.manager.BillingSummary(14, 200)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, summary)
+}
+
+func (s *Server) handleClearBillingHistory(w http.ResponseWriter, r *http.Request) {
+	if err := s.store.ClearFinishedBillingRecords(); err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	s.manager.Emit("info", "billing", "", "已清空历史已结束的计费账单记录（运行中节点保留）")
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleSyncCloudBilling(w http.ResponseWriter, r *http.Request) {
+	if _, err := s.manager.SyncCloudBilling(r.Context()); err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	summary, err := s.manager.BillingSummary(14, 200)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, summary)
+}
+
+func (s *Server) handleExportBillingCSV(w http.ResponseWriter, r *http.Request) {
+	summary, err := s.manager.BillingSummary(30, 1000)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=\"phantomrelay-billing-%s.csv\"", time.Now().Format("20060102-150405")))
+	cw := csv.NewWriter(w)
+	_ = cw.Write([]string{
+		"node_id", "node_name", "provider", "region", "account_name", "instance_id", "public_ip",
+		"is_spot", "status", "started_at", "ended_at", "duration_sec",
+		"bytes_tx", "bytes_rx", "hourly_cost_cny", "traffic_price_cny_per_gb",
+		"compute_cost_cny", "traffic_cost_cny", "total_cost_cny", "end_reason",
+	})
+	for _, rec := range summary.Records {
+		ended := ""
+		if rec.EndedAt != nil {
+			ended = rec.EndedAt.Format(time.RFC3339)
+		}
+		_ = cw.Write([]string{
+			rec.NodeID,
+			rec.NodeName,
+			string(rec.Provider),
+			rec.Region,
+			rec.AccountName,
+			rec.InstanceID,
+			rec.PublicIP,
+			strconv.FormatBool(rec.IsSpot),
+			rec.Status,
+			rec.StartedAt.Format(time.RFC3339),
+			ended,
+			strconv.FormatInt(rec.DurationSec, 10),
+			strconv.FormatInt(rec.BytesTx, 10),
+			strconv.FormatInt(rec.BytesRx, 10),
+			fmt.Sprintf("%.4f", rec.HourlyCostCNY),
+			fmt.Sprintf("%.4f", rec.TrafficPriceCNYPerGB),
+			fmt.Sprintf("%.6f", rec.ComputeCostCNY),
+			fmt.Sprintf("%.6f", rec.TrafficCostCNY),
+			fmt.Sprintf("%.6f", rec.TotalCostCNY),
+			rec.EndReason,
+		})
+	}
+	cw.Flush()
 }
 
 func corsMiddleware(next http.Handler) http.Handler {

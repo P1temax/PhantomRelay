@@ -10,8 +10,10 @@ import {
   type LanguageMode,
   type ResolvedLanguage,
 } from '@/lib/i18n'
+import { getBillingMessages } from '@/lib/billingI18n'
 import type {
   AccountCheckResult,
+  BillingSummary,
   CloudAccount,
   DashboardSnapshot,
   IPHistoryRecord,
@@ -34,6 +36,7 @@ export type NavTab =
   | 'audit'
   | 'ip-history'
   | 'events'
+  | 'billing'
   | 'accounts'
   | 'policy'
   | 'templates'
@@ -110,6 +113,9 @@ interface PhantomRelayState {
   accountChecks: Record<string, AccountCheckResult>
   checkingAccountId: string | null
   ipHistory: IPHistoryRecord[]
+  billingSummary: BillingSummary | null
+  billingLoading: boolean
+  billingSyncing: boolean
   preview: ProvisionPreview | null
   tunStatus: TUNStatus | null
   tunBusy: boolean
@@ -139,6 +145,14 @@ interface PhantomRelayState {
   fetchIPHistory: () => Promise<void>
   deleteIPHistory: (id: number) => Promise<void>
   clearIPHistory: () => Promise<void>
+  fetchBillingSummary: (days?: number) => Promise<void>
+  updateBillingBudget: (req: {
+    budget_daily_cny?: number
+    budget_monthly_cny?: number
+    traffic_price_cny_per_gb?: number
+  }) => Promise<void>
+  clearBillingHistory: () => Promise<void>
+  syncCloudBilling: () => Promise<void>
   fetchPreview: () => Promise<void>
   fetchTUNStatus: () => Promise<void>
   updateTUNConfig: (cfg: TUNConfig) => Promise<void>
@@ -207,6 +221,9 @@ export const usePhantomRelayStore = create<PhantomRelayState>((set, get) => ({
   accountChecks: {},
   checkingAccountId: null,
   ipHistory: [],
+  billingSummary: null,
+  billingLoading: false,
+  billingSyncing: false,
   preview: null,
   tunStatus: null,
   tunBusy: false,
@@ -393,7 +410,12 @@ export const usePhantomRelayStore = create<PhantomRelayState>((set, get) => ({
     const open = () => {
       if (closed) return
       ws = new WebSocket(wsUrl())
-      ws.onopen = () => set({ wsConnected: true, loading: false })
+      ws.onopen = () => {
+        set({ wsConnected: true, loading: false })
+        if (get().accounts.length === 0 || !get().snapshot) {
+          void get().fetchInitial()
+        }
+      }
       ws.onmessage = (ev) => {
         try {
           const msg = JSON.parse(ev.data)
@@ -776,6 +798,55 @@ export const usePhantomRelayStore = create<PhantomRelayState>((set, get) => ({
     } catch (e) {
       set({ probeLoading: false })
       get().pushToast(t.probeFailed((e as Error).message), 'destructive')
+    }
+  },
+
+  fetchBillingSummary: async (days = 14) => {
+    set({ billingLoading: true })
+    try {
+      const res = await apiFetch<BillingSummary>(`/api/v1/billing/summary?days=${days}&limit=200`)
+      set({ billingSummary: res, billingLoading: false })
+    } catch (e) {
+      set({ billingLoading: false })
+      get().pushToast((e as Error).message, 'destructive')
+    }
+  },
+
+  updateBillingBudget: async (req) => {
+    const bm = getBillingMessages(get().resolvedLanguage)
+    try {
+      const res = await apiFetch<BillingSummary>('/api/v1/billing/budget', {
+        method: 'PUT',
+        body: JSON.stringify(req),
+      })
+      set({ billingSummary: res })
+      get().pushToast(bm.toastBudgetUpdated, 'success')
+    } catch (e) {
+      get().pushToast((e as Error).message, 'destructive')
+    }
+  },
+
+  clearBillingHistory: async () => {
+    const bm = getBillingMessages(get().resolvedLanguage)
+    try {
+      await apiFetch('/api/v1/billing/clear', { method: 'POST' })
+      await get().fetchBillingSummary()
+      get().pushToast(bm.toastHistoryCleared, 'success')
+    } catch (e) {
+      get().pushToast((e as Error).message, 'destructive')
+    }
+  },
+
+  syncCloudBilling: async () => {
+    const bm = getBillingMessages(get().resolvedLanguage)
+    set({ billingSyncing: true })
+    try {
+      const res = await apiFetch<BillingSummary>('/api/v1/billing/sync-cloud', { method: 'POST' })
+      set({ billingSummary: res, billingSyncing: false })
+      get().pushToast(bm.toastCloudSynced, 'success')
+    } catch (e) {
+      set({ billingSyncing: false })
+      get().pushToast((e as Error).message, 'destructive')
     }
   },
 }))

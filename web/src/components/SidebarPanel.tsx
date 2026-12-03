@@ -13,6 +13,7 @@ import {
   ScrollText,
   Settings,
   SlidersHorizontal,
+  Wallet,
 } from 'lucide-react'
 import { useI18n, usePhantomRelayStore, type NavTab } from '@/store/usePhantomRelayStore'
 import { cn } from '@/lib/utils'
@@ -29,6 +30,7 @@ const AUDIT_NAV: NavItemDef[] = [
   { id: 'audit', icon: Activity },
   { id: 'ip-history', icon: Globe },
   { id: 'events', icon: ScrollText },
+  { id: 'billing', icon: Wallet },
 ]
 
 const SYSTEM_NAV: NavItemDef[] = [

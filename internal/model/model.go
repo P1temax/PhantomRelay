@@ -103,6 +103,9 @@ type PoolConfig struct {
 	DialTimeoutSec          int          `json:"dial_timeout_sec"`
 	UDPTimeoutSec        int          `json:"udp_timeout_sec"`
 	SingBoxMirrorURL     string       `json:"singbox_mirror_url"`
+	BudgetDailyCNY       float64      `json:"budget_daily_cny"`
+	BudgetMonthlyCNY     float64      `json:"budget_monthly_cny"`
+	TrafficPriceCNYPerGB float64      `json:"traffic_price_cny_per_gb"`
 	UpdatedAt            time.Time    `json:"updated_at"`
 }
 
@@ -187,6 +190,8 @@ type DashboardSnapshot struct {
 	LocalPublicIP         string             `json:"local_public_ip"`
 	GatewayListenAddr     string             `json:"gateway_listen_addr"`
 	EstimatedHourlyCost   float64            `json:"estimated_hourly_cost_cny"`
+	TodayCostCNY          float64            `json:"today_cost_cny"`
+	TotalCostCNY          float64            `json:"total_cost_cny"`
 	UptimeSec             int64              `json:"uptime_sec"`
 	RecentConnections     []ConnectionRecord `json:"recent_connections"`
 	RecentEvents          []AuditEvent       `json:"recent_events"`
@@ -259,4 +264,94 @@ type IPHistoryRecord struct {
 	BytesTx     int64        `json:"bytes_tx"`
 	BytesRx     int64        `json:"bytes_rx"`
 	Note        string       `json:"note,omitempty"`
+}
+
+type BillingRecord struct {
+	ID                   int64        `json:"id"`
+	NodeID               string       `json:"node_id"`
+	NodeName             string       `json:"node_name"`
+	AccountID            string       `json:"account_id"`
+	AccountName          string       `json:"account_name"`
+	Provider             ProviderType `json:"provider"`
+	Region               string       `json:"region"`
+	InstanceID           string       `json:"instance_id"`
+	PublicIP             string       `json:"public_ip"`
+	IsSpot               bool         `json:"is_spot"`
+	HourlyCostCNY        float64      `json:"hourly_cost_cny"`
+	TrafficPriceCNYPerGB float64      `json:"traffic_price_cny_per_gb"`
+	PriceSource          string       `json:"price_source,omitempty"` // e.g. aliyun-ecs-describe-price, tencent-cvm-inquiry-price, aws-ec2-spot-price, config-estimate
+	StartedAt            time.Time    `json:"started_at"`
+	EndedAt              *time.Time   `json:"ended_at,omitempty"`
+	DurationSec          int64        `json:"duration_sec"`
+	BytesTx              int64        `json:"bytes_tx"`
+	BytesRx              int64        `json:"bytes_rx"`
+	ComputeCostCNY       float64      `json:"compute_cost_cny"`
+	TrafficCostCNY       float64      `json:"traffic_cost_cny"`
+	TotalCostCNY         float64      `json:"total_cost_cny"`
+	Status               string       `json:"status"` // running, finished, failed
+	EndReason            string       `json:"end_reason,omitempty"`
+}
+
+type BillingProviderBreakdown struct {
+	Provider       ProviderType `json:"provider"`
+	NodeCount      int          `json:"node_count"`
+	ActiveCount    int          `json:"active_count"`
+	DurationSec    int64        `json:"duration_sec"`
+	BytesTx        int64        `json:"bytes_tx"`
+	BytesRx        int64        `json:"bytes_rx"`
+	ComputeCostCNY float64      `json:"compute_cost_cny"`
+	TrafficCostCNY float64      `json:"traffic_cost_cny"`
+	TotalCostCNY   float64      `json:"total_cost_cny"`
+}
+
+type BillingDailyPoint struct {
+	Date           string  `json:"date"` // YYYY-MM-DD
+	ComputeCostCNY float64 `json:"compute_cost_cny"`
+	TrafficCostCNY float64 `json:"traffic_cost_cny"`
+	TotalCostCNY   float64 `json:"total_cost_cny"`
+	NodeCount      int     `json:"node_count"`
+	BytesTotal     int64   `json:"bytes_total"`
+}
+
+type BillingSummary struct {
+	Currency             string                     `json:"currency"`
+	CurrentHourlyRateCNY float64                    `json:"current_hourly_rate_cny"`
+	ProjectedDailyCNY    float64                    `json:"projected_daily_cny"`
+	ProjectedMonthlyCNY  float64                    `json:"projected_monthly_cny"`
+	TodayCostCNY         float64                    `json:"today_cost_cny"`
+	MonthCostCNY         float64                    `json:"month_cost_cny"`
+	TotalCostCNY         float64                    `json:"total_cost_cny"`
+	TotalComputeCostCNY  float64                    `json:"total_compute_cost_cny"`
+	TotalTrafficCostCNY  float64                    `json:"total_traffic_cost_cny"`
+	TotalBytesTx         int64                      `json:"total_bytes_tx"`
+	TotalBytesRx         int64                      `json:"total_bytes_rx"`
+	TotalDurationSec     int64                      `json:"total_duration_sec"`
+	ActiveNodes          int                        `json:"active_nodes"`
+	TotalRecords         int                        `json:"total_records"`
+	BudgetDailyCNY       float64                    `json:"budget_daily_cny"`
+	BudgetMonthlyCNY     float64                    `json:"budget_monthly_cny"`
+	TrafficPriceCNYPerGB float64                    `json:"traffic_price_cny_per_gb"`
+	DailyBudgetExceeded  bool                       `json:"daily_budget_exceeded"`
+	MonthlyBudgetExceeded bool                      `json:"monthly_budget_exceeded"`
+	ByProvider           []BillingProviderBreakdown `json:"by_provider"`
+	DailySeries          []BillingDailyPoint        `json:"daily_series"`
+	CloudBills           []CloudBillSnapshot        `json:"cloud_bills"`
+	Records              []BillingRecord            `json:"records"`
+}
+
+type CloudBillSnapshot struct {
+	AccountID            string       `json:"account_id"`
+	AccountName          string       `json:"account_name"`
+	Provider             ProviderType `json:"provider"`
+	Currency             string       `json:"currency"`
+	AvailableBalance     *float64     `json:"available_balance,omitempty"`
+	CashBalance          *float64     `json:"cash_balance,omitempty"`
+	FreezeAmount         *float64     `json:"freeze_amount,omitempty"`
+	BillingCycle         string       `json:"billing_cycle"` // YYYY-MM
+	MonthOfficialCost    float64      `json:"month_official_cost"`
+	MonthOfficialCostCNY float64      `json:"month_official_cost_cny"`
+	TodayOfficialCostCNY float64      `json:"today_official_cost_cny"`
+	Source               string       `json:"source"`
+	SyncedAt             time.Time    `json:"synced_at"`
+	Error                string       `json:"error,omitempty"`
 }
