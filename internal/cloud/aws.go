@@ -514,7 +514,10 @@ func (p *AWSProvider) SwapEIP(ctx context.Context, acc model.CloudAccount, node 
 		AllocationID string `xml:"allocationId"`
 	}
 	if err := p.callQuery(ctx, "ec2", region, "2016-11-15", "AllocateAddress", acc, map[string]string{
-		"Domain": "vpc",
+		"Domain":                             "vpc",
+		"TagSpecification.1.ResourceType":    "elastic-ip",
+		"TagSpecification.1.Tag.1.Key":       "managed-by",
+		"TagSpecification.1.Tag.1.Value":     "phantomrelay",
 	}, &allocResp); err != nil {
 		return "", "", 0, err
 	}
@@ -526,18 +529,53 @@ func (p *AWSProvider) SwapEIP(ctx context.Context, acc model.CloudAccount, node 
 		"InstanceId":         node.InstanceID,
 		"AllowReassociation": "true",
 	}, nil); err != nil {
-		_ = p.callQuery(ctx, "ec2", region, "2016-11-15", "ReleaseAddress", acc, map[string]string{
-			"AllocationId": allocResp.AllocationID,
-		}, nil)
+		rbCtx, rbCancel := context.WithTimeout(context.Background(), 25*time.Second)
+		p.disassociateAndReleaseEIP(rbCtx, acc, region, allocResp.AllocationID, "")
+		rbCancel()
 		return "", "", 0, err
 	}
-	// Release old EIP after new EIP is cleanly bound (zero downtime)
+	// Release old EIP after new EIP is cleanly bound (with retry & fresh context so InUse never leaks it)
 	if node.EIPAllocationID != "" && node.EIPAllocationID != allocResp.AllocationID {
-		_ = p.callQuery(ctx, "ec2", region, "2016-11-15", "ReleaseAddress", acc, map[string]string{
-			"AllocationId": node.EIPAllocationID,
-		}, nil)
+		relCtx, relCancel := context.WithTimeout(context.Background(), 25*time.Second)
+		p.disassociateAndReleaseEIP(relCtx, acc, region, node.EIPAllocationID, "")
+		relCancel()
 	}
 	return allocResp.PublicIP, allocResp.AllocationID, node.ListenPort, nil
+}
+
+// ReapOrphanEIPs sweeps unassociated AWS Elastic IPs tagged managed-by=phantomrelay
+// so no idle EIP billing leaks occur.
+func (p *AWSProvider) ReapOrphanEIPs(ctx context.Context, acc model.CloudAccount) (int, error) {
+	if strings.TrimSpace(acc.AccessKeyID) == "" || strings.TrimSpace(acc.AccessKeySecret) == "" {
+		return 0, nil
+	}
+	reaped := 0
+	for _, region := range acc.Regions {
+		var resp struct {
+			Items []struct {
+				AllocationID  string `xml:"allocationId"`
+				AssociationID string `xml:"associationId"`
+				InstanceID    string `xml:"instanceId"`
+			} `xml:"addressesSet>item"`
+		}
+		if err := p.callQuery(ctx, "ec2", region, "2016-11-15", "DescribeAddresses", acc, map[string]string{
+			"Filter.1.Name":    "tag:managed-by",
+			"Filter.1.Value.1": "phantomrelay",
+		}, &resp); err != nil {
+			continue
+		}
+		for _, it := range resp.Items {
+			if it.AllocationID == "" || it.AssociationID != "" || it.InstanceID != "" {
+				continue
+			}
+			if err := p.callQuery(ctx, "ec2", region, "2016-11-15", "ReleaseAddress", acc, map[string]string{
+				"AllocationId": it.AllocationID,
+			}, nil); err == nil {
+				reaped++
+			}
+		}
+	}
+	return reaped, nil
 }
 
 func (p *AWSProvider) RenewLease(ctx context.Context, acc model.CloudAccount, region, instanceID string, newReleaseAt time.Time) error {

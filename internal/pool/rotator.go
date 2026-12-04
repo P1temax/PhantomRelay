@@ -236,7 +236,7 @@ func (m *Manager) rotateBySwapEIP(ctx context.Context, cfg model.PoolConfig, tar
 	m.pool.DrainAndRemove(target.ID, drainTimeout)
 
 	// Step 2: Swap EIP on cloud provider (keeps the same VM running)
-	swapCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	swapCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	newIP, newEIPID, newPort, swapErr := prov.SwapEIP(swapCtx, acc, target)
 	cancel()
 	if swapErr != nil {

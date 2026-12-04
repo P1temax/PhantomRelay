@@ -463,8 +463,47 @@ func (p *AliyunProvider) DestroyInstance(ctx context.Context, acc model.CloudAcc
 	}, nil)
 }
 
+func (p *AliyunProvider) waitEIPAvailable(ctx context.Context, acc model.CloudAccount, region, eipID string) error {
+	deadline := time.Now().Add(20 * time.Second)
+	for time.Now().Before(deadline) {
+		var resp struct {
+			EipAddresses struct {
+				EipAddress []struct {
+					AllocationId string `json:"AllocationId"`
+					Status       string `json:"Status"`
+				} `json:"EipAddress"`
+			} `json:"EipAddresses"`
+		}
+		if err := p.callVPC(ctx, acc, region, map[string]string{
+			"Action":       "DescribeEipAddresses",
+			"RegionId":     region,
+			"AllocationId": eipID,
+		}, &resp); err == nil && len(resp.EipAddresses.EipAddress) > 0 {
+			st := resp.EipAddresses.EipAddress[0].Status
+			if st == "Available" {
+				return nil
+			}
+			if st != "Associating" && st != "Unassociating" && st != "" {
+				return fmt.Errorf("aliyun EIP %s unexpected status %q", eipID, st)
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(1500 * time.Millisecond):
+		}
+	}
+	return fmt.Errorf("timeout waiting for aliyun EIP %s to become Available", eipID)
+}
+
 func (p *AliyunProvider) SwapEIP(ctx context.Context, acc model.CloudAccount, node model.Node) (string, string, int, error) {
 	oldEIPID := node.EIPAllocationID
+	// Check if instance already has an attached EIP before calling ConvertNatPublicIpToEip
+	if oldEIPID == "" && node.InstanceID != "" {
+		if existing := p.findInstanceEIPs(ctx, acc, node.Region, node.InstanceID); len(existing) > 0 {
+			oldEIPID = existing[0]
+		}
+	}
 	// If the instance currently has a standard NAT public IP (no EIPAllocationID),
 	// convert it to an EIP first so Unassociate/AssociateEipAddress succeeds.
 	if oldEIPID == "" && node.InstanceID != "" {
@@ -473,32 +512,22 @@ func (p *AliyunProvider) SwapEIP(ctx context.Context, acc model.CloudAccount, no
 			"RegionId":   node.Region,
 			"InstanceId": node.InstanceID,
 		}, nil); err != nil {
-			return "", "", 0, fmt.Errorf("convert aliyun public IP to EIP: %w", err)
-		}
-		// Poll briefly for the converted EIP AllocationId
-		deadline := time.Now().Add(15 * time.Second)
-		for time.Now().Before(deadline) {
-			var desc struct {
-				Instances struct {
-					Instance []struct {
-						EipAddress struct {
-							AllocationId string `json:"AllocationId"`
-						} `json:"EipAddress"`
-					} `json:"Instance"`
-				} `json:"Instances"`
+			if !strings.Contains(err.Error(), "InvalidInstanceId.NotFoundPublicIp") && !strings.Contains(err.Error(), "NoPublicIp") {
+				return "", "", 0, fmt.Errorf("convert aliyun public IP to EIP: %w", err)
 			}
-			if dErr := p.callECS(ctx, acc, node.Region, map[string]string{
-				"Action":      "DescribeInstances",
-				"RegionId":    node.Region,
-				"InstanceIds": fmt.Sprintf(`["%s"]`, node.InstanceID),
-			}, &desc); dErr == nil && len(desc.Instances.Instance) > 0 && desc.Instances.Instance[0].EipAddress.AllocationId != "" {
-				oldEIPID = desc.Instances.Instance[0].EipAddress.AllocationId
-				break
-			}
-			select {
-			case <-ctx.Done():
-				return "", "", 0, ctx.Err()
-			case <-time.After(2 * time.Second):
+		} else {
+			// Poll briefly for the converted EIP AllocationId
+			deadline := time.Now().Add(20 * time.Second)
+			for time.Now().Before(deadline) {
+				if existing := p.findInstanceEIPs(ctx, acc, node.Region, node.InstanceID); len(existing) > 0 {
+					oldEIPID = existing[0]
+					break
+				}
+				select {
+				case <-ctx.Done():
+					return "", "", 0, ctx.Err()
+				case <-time.After(2 * time.Second):
+				}
 			}
 		}
 	}
@@ -520,7 +549,17 @@ func (p *AliyunProvider) SwapEIP(ctx context.Context, acc model.CloudAccount, no
 		"RegionId":           node.Region,
 		"Bandwidth":          strconv.Itoa(bw),
 		"InternetChargeType": "PayByTraffic",
+		"Tag.1.Key":          "managed-by",
+		"Tag.1.Value":        "phantomrelay",
 	}, &alloc); err != nil {
+		return "", "", 0, err
+	}
+
+	// Wait for the newly allocated EIP to reach Available status before associating
+	if err := p.waitEIPAvailable(ctx, acc, node.Region, alloc.AllocationId); err != nil {
+		rbCtx, rbCancel := context.WithTimeout(context.Background(), 35*time.Second)
+		_ = p.unassociateAndReleaseEIP(rbCtx, acc, node.Region, "", alloc.AllocationId)
+		rbCancel()
 		return "", "", 0, err
 	}
 
@@ -530,10 +569,61 @@ func (p *AliyunProvider) SwapEIP(ctx context.Context, acc model.CloudAccount, no
 		"AllocationId": alloc.AllocationId,
 		"InstanceId":   node.InstanceID,
 	}, nil); err != nil {
-		_ = p.unassociateAndReleaseEIP(ctx, acc, node.Region, "", alloc.AllocationId)
+		// Rollback newly allocated EIP with a fresh context so an expiring swapCtx never leaks it
+		rbCtx, rbCancel := context.WithTimeout(context.Background(), 35*time.Second)
+		_ = p.unassociateAndReleaseEIP(rbCtx, acc, node.Region, "", alloc.AllocationId)
+		rbCancel()
 		return "", "", 0, err
 	}
 	return alloc.EipAddress, alloc.AllocationId, node.ListenPort, nil
+}
+
+// ReapOrphanEIPs sweeps unattached (Available) Aliyun EIPs tagged managed-by=phantomrelay
+// older than 2 minutes so no idle EIP leaks occur.
+func (p *AliyunProvider) ReapOrphanEIPs(ctx context.Context, acc model.CloudAccount) (int, error) {
+	reaped := 0
+	regions := acc.Regions
+	if len(regions) == 0 {
+		regions = []string{"cn-hongkong"}
+	}
+	now := time.Now()
+	for _, region := range regions {
+		var resp struct {
+			EipAddresses struct {
+				EipAddress []struct {
+					AllocationId   string `json:"AllocationId"`
+					Status         string `json:"Status"`
+					AllocationTime string `json:"AllocationTime"`
+				} `json:"EipAddress"`
+			} `json:"EipAddresses"`
+		}
+		if err := p.callVPC(ctx, acc, region, map[string]string{
+			"Action":      "DescribeEipAddresses",
+			"RegionId":    region,
+			"Status":      "Available",
+			"Tag.1.Key":   "managed-by",
+			"Tag.1.Value": "phantomrelay",
+			"PageSize":    "100",
+		}, &resp); err != nil {
+			continue
+		}
+		for _, e := range resp.EipAddresses.EipAddress {
+			if e.AllocationId == "" || e.Status != "Available" {
+				continue
+			}
+			if created, err := time.Parse(time.RFC3339, e.AllocationTime); err == nil && now.Sub(created) < 2*time.Minute {
+				continue
+			}
+			if err := p.callVPC(ctx, acc, region, map[string]string{
+				"Action":       "ReleaseEipAddress",
+				"RegionId":     region,
+				"AllocationId": e.AllocationId,
+			}, nil); err == nil {
+				reaped++
+			}
+		}
+	}
+	return reaped, nil
 }
 
 func (p *AliyunProvider) RenewLease(ctx context.Context, acc model.CloudAccount, region, instanceID string, newReleaseAt time.Time) error {

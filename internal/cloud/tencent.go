@@ -738,7 +738,7 @@ func (p *TencentProvider) disassociateAndReleaseEIP(ctx context.Context, acc mod
 		"AddressId": eipID,
 	}, nil)
 
-	deadline := time.Now().Add(25 * time.Second)
+	deadline := time.Now().Add(35 * time.Second)
 	var lastErr error
 	for time.Now().Before(deadline) {
 		var desc struct {
@@ -756,7 +756,8 @@ func (p *TencentProvider) disassociateAndReleaseEIP(ctx context.Context, acc mod
 				return nil // already released
 			}
 			st := desc.Response.AddressSet[0].AddressStatus
-			if st == "UNBIND" {
+			switch st {
+			case "UNBIND":
 				if rErr := p.callTC3(ctx, "vpc", "vpc.tencentcloudapi.com", "2017-03-12", "ReleaseAddresses", region, acc, map[string]any{
 					"AddressIds": []string{eipID},
 				}, nil); rErr == nil {
@@ -764,6 +765,11 @@ func (p *TencentProvider) disassociateAndReleaseEIP(ctx context.Context, acc mod
 				} else {
 					lastErr = rErr
 				}
+			case "BIND":
+				// Re-issue DisassociateAddress in case the first call ran while BINDING/CREATING
+				_ = p.callTC3(ctx, "vpc", "vpc.tencentcloudapi.com", "2017-03-12", "DisassociateAddress", region, acc, map[string]any{
+					"AddressId": eipID,
+				}, nil)
 			}
 		} else {
 			// Fallback: try direct release in case DescribeAddresses failed transiently
@@ -782,6 +788,39 @@ func (p *TencentProvider) disassociateAndReleaseEIP(ctx context.Context, acc mod
 		}
 	}
 	return lastErr
+}
+
+// waitEIPReady polls DescribeAddresses until a freshly allocated Tencent EIP
+// transitions from CREATING to UNBIND so AssociateAddress never fails with AddressStatusNotPermit.
+func (p *TencentProvider) waitEIPReady(ctx context.Context, acc model.CloudAccount, region, eipID string) error {
+	deadline := time.Now().Add(25 * time.Second)
+	for time.Now().Before(deadline) {
+		var desc struct {
+			Response struct {
+				AddressSet []struct {
+					AddressId     string `json:"AddressId"`
+					AddressStatus string `json:"AddressStatus"`
+				} `json:"AddressSet"`
+			} `json:"Response"`
+		}
+		if err := p.callTC3(ctx, "vpc", "vpc.tencentcloudapi.com", "2017-03-12", "DescribeAddresses", region, acc, map[string]any{
+			"AddressIds": []string{eipID},
+		}, &desc); err == nil && len(desc.Response.AddressSet) > 0 {
+			st := desc.Response.AddressSet[0].AddressStatus
+			if st == "UNBIND" {
+				return nil
+			}
+			if st != "CREATING" && st != "UNBINDING" {
+				return fmt.Errorf("tencent EIP %s unexpected status %q", eipID, st)
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(1500 * time.Millisecond):
+		}
+	}
+	return fmt.Errorf("timeout waiting for tencent EIP %s to become UNBIND", eipID)
 }
 
 func (p *TencentProvider) DestroyInstance(ctx context.Context, acc model.CloudAccount, region, instanceID, eipID string) error {
@@ -806,35 +845,34 @@ func (p *TencentProvider) DestroyInstance(ctx context.Context, acc model.CloudAc
 
 func (p *TencentProvider) SwapEIP(ctx context.Context, acc model.CloudAccount, node model.Node) (string, string, int, error) {
 	oldEIPID := node.EIPAllocationID
+	// Check if instance already has an attached EIP before calling TransformAddress
+	if oldEIPID == "" && node.InstanceID != "" {
+		if existing := p.findInstanceEIPs(ctx, acc, node.Region, node.InstanceID); len(existing) > 0 {
+			oldEIPID = existing[0]
+		}
+	}
 	// If the CVM currently uses an instance-bound normal public IP (no EIPAllocationID),
 	// transform it into an EIP first so Disassociate/AssociateAddress succeeds.
 	if oldEIPID == "" && node.InstanceID != "" {
 		if err := p.callTC3(ctx, "vpc", "vpc.tencentcloudapi.com", "2017-03-12", "TransformAddress", node.Region, acc, map[string]any{
 			"InstanceId": node.InstanceID,
 		}, nil); err != nil {
-			return "", "", 0, fmt.Errorf("tencent TransformAddress: %w", err)
-		}
-		deadline := time.Now().Add(15 * time.Second)
-		for time.Now().Before(deadline) {
-			var addrResp struct {
-				Response struct {
-					AddressSet []struct {
-						AddressId string `json:"AddressId"`
-					} `json:"AddressSet"`
-				} `json:"Response"`
+			// Ignore InstanceHasNoWanIP: CVM already has no public IP, proceed to allocate & bind a fresh EIP
+			if !strings.Contains(err.Error(), "InstanceHasNoWanIP") {
+				return "", "", 0, fmt.Errorf("tencent TransformAddress: %w", err)
 			}
-			if aErr := p.callTC3(ctx, "vpc", "vpc.tencentcloudapi.com", "2017-03-12", "DescribeAddresses", node.Region, acc, map[string]any{
-				"Filters": []map[string]any{
-					{"Name": "instance-id", "Values": []string{node.InstanceID}},
-				},
-			}, &addrResp); aErr == nil && len(addrResp.Response.AddressSet) > 0 {
-				oldEIPID = addrResp.Response.AddressSet[0].AddressId
-				break
-			}
-			select {
-			case <-ctx.Done():
-				return "", "", 0, ctx.Err()
-			case <-time.After(2 * time.Second):
+		} else {
+			deadline := time.Now().Add(20 * time.Second)
+			for time.Now().Before(deadline) {
+				if existing := p.findInstanceEIPs(ctx, acc, node.Region, node.InstanceID); len(existing) > 0 {
+					oldEIPID = existing[0]
+					break
+				}
+				select {
+				case <-ctx.Done():
+					return "", "", 0, ctx.Err()
+				case <-time.After(2 * time.Second):
+				}
 			}
 		}
 	}
@@ -850,6 +888,9 @@ func (p *TencentProvider) SwapEIP(ctx context.Context, acc model.CloudAccount, n
 	if err := p.callTC3(ctx, "vpc", "vpc.tencentcloudapi.com", "2017-03-12", "AllocateAddresses", node.Region, acc, map[string]any{
 		"AddressCount":       1,
 		"InternetChargeType": "TRAFFIC_POSTPAID_BY_HOUR",
+		"Tags": []map[string]string{
+			{"Key": "managed-by", "Value": "phantomrelay"},
+		},
 	}, &allocResp); err != nil {
 		return "", "", 0, err
 	}
@@ -857,16 +898,77 @@ func (p *TencentProvider) SwapEIP(ctx context.Context, acc model.CloudAccount, n
 		return "", "", 0, fmt.Errorf("tencent AllocateAddresses returned empty set")
 	}
 	eipID := allocResp.Response.AddressSet[0]
+
+	// Wait for the newly allocated EIP to transition from CREATING -> UNBIND
+	if err := p.waitEIPReady(ctx, acc, node.Region, eipID); err != nil {
+		rbCtx, rbCancel := context.WithTimeout(context.Background(), 35*time.Second)
+		_ = p.disassociateAndReleaseEIP(rbCtx, acc, node.Region, eipID)
+		rbCancel()
+		return "", "", 0, err
+	}
+
 	if err := p.callTC3(ctx, "vpc", "vpc.tencentcloudapi.com", "2017-03-12", "AssociateAddress", node.Region, acc, map[string]any{
 		"AddressId":  eipID,
 		"InstanceId": node.InstanceID,
 	}, nil); err != nil {
-		// Rollback newly allocated EIP so it is never left idle
-		_ = p.disassociateAndReleaseEIP(ctx, acc, node.Region, eipID)
+		// Rollback newly allocated EIP with a fresh context so an expiring swapCtx never leaks it
+		rbCtx, rbCancel := context.WithTimeout(context.Background(), 35*time.Second)
+		_ = p.disassociateAndReleaseEIP(rbCtx, acc, node.Region, eipID)
+		rbCancel()
 		return "", "", 0, err
 	}
 	ip, err := p.waitPublicIP(ctx, acc, node.Region, node.InstanceID)
 	return ip, eipID, node.ListenPort, err
+}
+
+// ReapOrphanEIPs sweeps unattached (UNBIND) Tencent EIPs tagged managed-by=phantomrelay
+// that are older than 2 minutes, guaranteeing zero idle EIP billing leaks.
+func (p *TencentProvider) ReapOrphanEIPs(ctx context.Context, acc model.CloudAccount) (int, error) {
+	reaped := 0
+	regions := acc.Regions
+	if len(regions) == 0 {
+		regions = []string{"ap-shanghai", "ap-guangzhou"}
+	}
+	now := time.Now()
+	for _, region := range regions {
+		var resp struct {
+			Response struct {
+				AddressSet []struct {
+					AddressId     string `json:"AddressId"`
+					AddressStatus string `json:"AddressStatus"`
+					CreatedTime   string `json:"CreatedTime"`
+				} `json:"AddressSet"`
+			} `json:"Response"`
+		}
+		if err := p.callTC3(ctx, "vpc", "vpc.tencentcloudapi.com", "2017-03-12", "DescribeAddresses", region, acc, map[string]any{
+			"Filters": []map[string]any{
+				{"Name": "address-status", "Values": []string{"UNBIND"}},
+				{"Name": "tag:managed-by", "Values": []string{"phantomrelay"}},
+			},
+			"Limit": 100,
+		}, &resp); err != nil {
+			continue
+		}
+		var toRelease []string
+		for _, a := range resp.Response.AddressSet {
+			if a.AddressId == "" || a.AddressStatus != "UNBIND" {
+				continue
+			}
+			// Grace period: skip freshly allocated EIPs (< 2m) that may be mid-SwapEIP
+			if created, err := time.Parse(time.RFC3339, a.CreatedTime); err == nil && now.Sub(created) < 2*time.Minute {
+				continue
+			}
+			toRelease = append(toRelease, a.AddressId)
+		}
+		if len(toRelease) > 0 {
+			if err := p.callTC3(ctx, "vpc", "vpc.tencentcloudapi.com", "2017-03-12", "ReleaseAddresses", region, acc, map[string]any{
+				"AddressIds": toRelease,
+			}, nil); err == nil {
+				reaped += len(toRelease)
+			}
+		}
+	}
+	return reaped, nil
 }
 
 func (p *TencentProvider) RenewLease(ctx context.Context, acc model.CloudAccount, region, instanceID string, newReleaseAt time.Time) error {

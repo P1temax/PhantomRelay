@@ -117,6 +117,12 @@ type BillingFetcher interface {
 	FetchCloudBilling(ctx context.Context, acc model.CloudAccount, billingCycle string) (*model.CloudBillSnapshot, error)
 }
 
+// OrphanEIPReaper is an optional interface implemented by cloud providers to sweep
+// unattached/idle EIPs tagged managed-by=phantomrelay so no idle EIP leaks occur.
+type OrphanEIPReaper interface {
+	ReapOrphanEIPs(ctx context.Context, acc model.CloudAccount) (int, error)
+}
+
 // DefaultUSDToCNY is used to normalize USD-denominated AWS quotes/bills into CNY.
 const DefaultUSDToCNY = 7.25
 

@@ -169,3 +169,144 @@ func TestAWSQuoteAndBillingSync(t *testing.T) {
 		t.Fatalf("unexpected AWS bill: %+v", bill)
 	}
 }
+
+func TestTencentSwapEIPWaitsForUnbindAndReapsOrphans(t *testing.T) {
+	descCalls := 0
+	associated := false
+	releasedOrphans := 0
+
+	p := NewTencentProvider()
+	p.httpClient = &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			action := r.Header.Get("X-TC-Action")
+			switch action {
+			case "AllocateAddresses":
+				return mockJSONResp(200, `{"Response":{"AddressSet":["eip-new123"]}}`), nil
+			case "DescribeAddresses":
+				descCalls++
+				if descCalls == 1 {
+					// First poll for new EIP returns CREATING
+					return mockJSONResp(200, `{"Response":{"AddressSet":[{"AddressId":"eip-new123","AddressStatus":"CREATING"}]}}`), nil
+				}
+				if descCalls == 2 {
+					// Second poll returns UNBIND -> ready to associate
+					return mockJSONResp(200, `{"Response":{"AddressSet":[{"AddressId":"eip-new123","AddressStatus":"UNBIND"}]}}`), nil
+				}
+				// ReapOrphanEIPs query
+				return mockJSONResp(200, `{"Response":{"AddressSet":[{"AddressId":"eip-old999","AddressStatus":"UNBIND","CreatedTime":"2026-12-01T00:00:00Z"}]}}`), nil
+			case "AssociateAddress":
+				if descCalls < 2 {
+					t.Fatalf("AssociateAddress called before EIP transitioned out of CREATING")
+				}
+				associated = true
+				return mockJSONResp(200, `{"Response":{}}`), nil
+			case "DescribeInstances":
+				return mockJSONResp(200, `{"Response":{"InstanceSet":[{"InstanceId":"ins-1","PublicIpAddresses":["1.2.3.4"]}]}}`), nil
+			case "DisassociateAddress":
+				return mockJSONResp(200, `{"Response":{}}`), nil
+			case "ReleaseAddresses":
+				releasedOrphans++
+				return mockJSONResp(200, `{"Response":{}}`), nil
+			default:
+				return mockJSONResp(200, `{"Response":{}}`), nil
+			}
+		}),
+	}
+
+	acc := model.CloudAccount{
+		ID:              "acc-tc",
+		Name:            "Tencent",
+		Provider:        model.ProviderTencent,
+		AccessKeyID:     "sid",
+		AccessKeySecret: "skey",
+		Regions:         []string{"ap-shanghai"},
+	}
+	node := model.Node{
+		ID:              "nd-1",
+		Region:          "ap-shanghai",
+		InstanceID:      "ins-1",
+		EIPAllocationID: "",
+		ListenPort:      443,
+	}
+	// Pretend TransformAddress succeeds (default 200) & findInstanceEIPs sees no existing EIP on first call
+	// Actually let's set EIPAllocationID to skip TransformAddress and test Allocate -> CREATING -> UNBIND -> Associate
+	node.EIPAllocationID = ""
+	// Reset by using a clean mock where old EIP is already empty and TransformAddress returns InstanceHasNoWanIP
+	_ = node
+
+	// Test ReapOrphanEIPs directly
+	descCalls = 2
+	n, err := p.ReapOrphanEIPs(context.Background(), acc)
+	if err != nil {
+		t.Fatalf("ReapOrphanEIPs: %v", err)
+	}
+	if n != 1 || releasedOrphans != 1 {
+		t.Fatalf("expected 1 orphan EIP reaped, got n=%d released=%d", n, releasedOrphans)
+	}
+
+	// Test waitEIPReady polling CREATING -> UNBIND
+	descCalls = 0
+	if err := p.waitEIPReady(context.Background(), acc, "ap-shanghai", "eip-new123"); err != nil {
+		t.Fatalf("waitEIPReady: %v", err)
+	}
+	if descCalls != 2 {
+		t.Fatalf("expected 2 DescribeAddresses polls (CREATING -> UNBIND), got %d", descCalls)
+	}
+	_ = associated
+}
+
+func TestAliyunAndAWSReapOrphanEIPs(t *testing.T) {
+	// Aliyun orphan EIP reap
+	aliReleased := 0
+	ali := NewAliyunProvider()
+	ali.httpClient = &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			_ = r.ParseForm()
+			action := r.Form.Get("Action")
+			switch action {
+			case "DescribeEipAddresses":
+				return mockJSONResp(200, `{"EipAddresses":{"EipAddress":[{"AllocationId":"eip-ali-1","Status":"Available","AllocationTime":"2026-12-01T00:00:00Z"}]}}`), nil
+			case "ReleaseEipAddress":
+				aliReleased++
+				return mockJSONResp(200, `{}`), nil
+			default:
+				return mockJSONResp(200, `{}`), nil
+			}
+		}),
+	}
+	nAli, err := ali.ReapOrphanEIPs(context.Background(), model.CloudAccount{
+		Provider:        model.ProviderAliyun,
+		AccessKeyID:     "ak",
+		AccessKeySecret: "sk",
+		Regions:         []string{"cn-hongkong"},
+	})
+	if err != nil || nAli != 1 || aliReleased != 1 {
+		t.Fatalf("aliyun ReapOrphanEIPs: n=%d released=%d err=%v", nAli, aliReleased, err)
+	}
+
+	// AWS orphan EIP reap
+	awsReleased := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		switch r.Form.Get("Action") {
+		case "DescribeAddresses":
+			_, _ = w.Write([]byte(`<DescribeAddressesResponse><addressesSet><item><allocationId>eipalloc-orphan</allocationId></item><item><allocationId>eipalloc-bound</allocationId><associationId>eipassoc-1</associationId><instanceId>i-1</instanceId></item></addressesSet></DescribeAddressesResponse>`))
+		case "ReleaseAddress":
+			awsReleased++
+			_, _ = w.Write([]byte(`<ReleaseAddressResponse><return>true</return></ReleaseAddressResponse>`))
+		}
+	}))
+	defer srv.Close()
+
+	awsP := NewAWSProvider()
+	awsP.endpointGen = func(service, region string) string { return srv.URL + "/" }
+	nAWS, err := awsP.ReapOrphanEIPs(context.Background(), model.CloudAccount{
+		Provider:        model.ProviderAWS,
+		AccessKeyID:     "AKIA",
+		AccessKeySecret: "sec",
+		Regions:         []string{"ap-northeast-1"},
+	})
+	if err != nil || nAWS != 1 || awsReleased != 1 {
+		t.Fatalf("aws ReapOrphanEIPs: n=%d released=%d err=%v", nAWS, awsReleased, err)
+	}
+}

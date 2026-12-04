@@ -97,6 +97,14 @@ func (r *Reaper) SweepOnce(ctx context.Context) (int, error) {
 				}
 			}
 		}
+
+		// Also sweep any unattached/idle EIPs tagged managed-by=phantomrelay
+		if eipReaper, ok := prov.(cloud.OrphanEIPReaper); ok {
+			if eipCount, rErr := eipReaper.ReapOrphanEIPs(ctx, acc); rErr == nil && eipCount > 0 {
+				reaped += eipCount
+				r.emit("warn", "reaper", "", fmt.Sprintf("Reaper 已清理 %s 账号 %s 名下 %d 个闲置未绑定 EIP（防止持续扣费）", acc.Provider, acc.Name, eipCount))
+			}
+		}
 	}
 	return reaped, nil
 }

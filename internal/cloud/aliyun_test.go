@@ -120,7 +120,11 @@ func TestAliyunProviderLifecycleAndRPCv1Signature(t *testing.T) {
 					"EipAddress":{"AllocationId":"eip-ali-001","IpAddress":"47.96.9.9"}
 				}]}}`), nil
 			case "DescribeEipAddresses":
-				return jsonResponse(200, `{"EipAddresses":{"EipAddress":[{"AllocationId":"eip-ali-001"}]}}`), nil
+				id := vals.Get("AllocationId")
+				if id == "" {
+					id = "eip-ali-001"
+				}
+				return jsonResponse(200, `{"EipAddresses":{"EipAddress":[{"AllocationId":"`+id+`","Status":"Available"}]}}`), nil
 			case "AllocateEipAddress":
 				return jsonResponse(200, `{"AllocationId":"eip-ali-002","EipAddress":"47.96.8.8"}`), nil
 			default:
