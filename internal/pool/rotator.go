@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"strings"
 	"time"
 
 	"phantomrelay/internal/model"
@@ -161,17 +162,19 @@ func (m *Manager) RotateOnce(ctx context.Context) bool {
 		}
 	}
 
-	if overdue == nil {
+	if overdue == nil || m.rotatingNodes[overdue.ID] {
 		m.rotateMu.Unlock()
 		return false
 	}
 
 	m.rotating = true
+	m.rotatingNodes[overdue.ID] = true
 	m.rotateMu.Unlock()
 
 	defer func() {
 		m.rotateMu.Lock()
 		m.rotating = false
+		delete(m.rotatingNodes, overdue.ID)
 		m.rotateMu.Unlock()
 	}()
 
@@ -188,7 +191,12 @@ func (m *Manager) executeNodeRotation(ctx context.Context, cfg model.PoolConfig,
 	useSwapEIP := false
 	switch mode {
 	case model.RotationModeSwapEIP:
-		useSwapEIP = true
+		if activeCount <= 1 {
+			m.Emit("warn", "reconciler", target.ID, "当前仅 1 个活跃节点，为避免断网空窗，定时轮换由 [EIP热换] 自动升级为「先建后毁」整机替换")
+			useSwapEIP = false
+		} else {
+			useSwapEIP = true
+		}
 	case model.RotationModeRecreateVM:
 		useSwapEIP = false
 	case model.RotationModeAuto:
@@ -198,7 +206,7 @@ func (m *Manager) executeNodeRotation(ctx context.Context, cfg model.PoolConfig,
 	}
 
 	if useSwapEIP {
-		if err := m.rotateBySwapEIP(ctx, cfg, target); err == nil {
+		if err := m.rotateBySwapEIP(ctx, cfg, &target); err == nil {
 			return
 		} else {
 			m.Emit("warn", "reconciler", target.ID, fmt.Sprintf("定时轮换 [EIP热换] 失败 (%v)，自动回退为「先建后毁」整机轮换", err))
@@ -208,7 +216,7 @@ func (m *Manager) executeNodeRotation(ctx context.Context, cfg model.PoolConfig,
 	_ = m.rotateByRecreateVM(ctx, cfg, target)
 }
 
-func (m *Manager) rotateBySwapEIP(ctx context.Context, cfg model.PoolConfig, target model.Node) error {
+func (m *Manager) rotateBySwapEIP(ctx context.Context, cfg model.PoolConfig, target *model.Node) error {
 	acc, err := m.store.GetAccount(target.AccountID, true)
 	if err != nil {
 		return fmt.Errorf("load account: %w", err)
@@ -230,21 +238,33 @@ func (m *Manager) rotateBySwapEIP(ctx context.Context, cfg model.PoolConfig, tar
 		prevRx = slot.BytesRx.Load()
 	}
 
+	// Tell ReconcileOnce this node is temporarily draining for an in-place EIP swap so it doesn't launch an extra VM
+	m.reconcileMu.Lock()
+	m.swappingCount++
+	m.reconcileMu.Unlock()
+	defer func() {
+		m.reconcileMu.Lock()
+		if m.swappingCount > 0 {
+			m.swappingCount--
+		}
+		m.reconcileMu.Unlock()
+	}()
+
 	// Step 1: Detach from routing pool and wait for in-flight TCP/UDP connections to finish cleanly
 	target.Status = model.StatusDraining
-	_ = m.store.UpsertNode(target)
+	_ = m.store.UpsertNode(*target)
 	m.pool.DrainAndRemove(target.ID, drainTimeout)
 
 	// Step 2: Swap EIP on cloud provider (keeps the same VM running)
 	swapCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
-	newIP, newEIPID, newPort, swapErr := prov.SwapEIP(swapCtx, acc, target)
+	newIP, newEIPID, newPort, swapErr := prov.SwapEIP(swapCtx, acc, *target)
 	cancel()
 	if swapErr != nil {
 		return swapErr
 	}
 
-	// Step 3: Record IP history & re-attach outbound slot
-	_ = m.store.FinishIPRecord(target, oldIP, "swapped", "定时轮换 EIP 热换", prevConns, prevTx, prevRx)
+	// Step 3: Record IP history & persist updated EIP while still StatusDraining (so fallback cleanup tracks the new EIP)
+	_ = m.store.FinishIPRecord(*target, oldIP, "swapped", "定时轮换 EIP 热换", prevConns, prevTx, prevRx)
 
 	target.PublicIP = newIP
 	target.EIPAllocationID = newEIPID
@@ -254,45 +274,45 @@ func (m *Manager) rotateBySwapEIP(ctx context.Context, cfg model.PoolConfig, tar
 	if newPort > 0 {
 		target.ListenPort = newPort
 	}
+	_ = m.store.UpsertNode(*target)
+	_ = m.store.UpdateBillingRecordIP(target.ID, newIP)
+
+	// Step 4: Verify new EIP reachability BEFORE re-attaching into OutboundPool so traffic never hits an unrouted EIP
+	probeWait := 1 * time.Second
+	if target.Provider == model.ProviderLocalSim {
+		probeWait = 150 * time.Millisecond
+	}
+	rtt, ready := probeNodeReadiness(ctx, *target, 5, probeWait)
+	if !ready {
+		return fmt.Errorf("new EIP %s:%d readiness probe timed out", target.DialHost, target.ListenPort)
+	}
+
+	// Step 5: Re-attach verified outbound slot to active routing pool
 	target.Status = model.StatusActive
+	target.LatencyMs = rtt
 	target.LastError = ""
 	target.LastHealthAt = time.Now()
 	nextAt := time.Now().Add(rotationIntervalDuration(cfg))
 	target.NextRotateAt = &nextAt
 
-	if err := m.pool.AddOrReplace(target); err != nil {
+	if err := m.pool.AddOrReplace(*target); err != nil {
+		target.Status = model.StatusDraining
 		return fmt.Errorf("re-attach outbound after EIP swap: %w", err)
 	}
-
-	// Brief readiness probe to refresh latency & verify new EIP is reachable
-	probeWait := 1 * time.Second
-	if target.Provider == model.ProviderLocalSim {
-		probeWait = 150 * time.Millisecond
-	}
-	for attempt := 0; attempt < 5; attempt++ {
-		if slot := m.pool.Get(target.ID); slot != nil {
-			if rtt, pErr := slot.ProbeTCPPort(ctx); pErr == nil {
-				target.LatencyMs = rtt
-				slot.SetLatencyMs(rtt)
-				break
-			}
-		}
-		time.Sleep(probeWait)
+	if slot := m.pool.Get(target.ID); slot != nil {
+		slot.SetLatencyMs(rtt)
 	}
 
-	_ = m.store.UpsertNode(target)
-	_ = m.store.RecordIPStart(target, "定时轮换 EIP 新 IP")
-	m.Emit("success", "reconciler", target.ID, fmt.Sprintf("定时轮换 [EIP热换] 完成: 节点 %s 出口 IP 已切换 %s -> %s (下次轮换 %s)", target.Name, oldIP, newIP, nextAt.Format("15:04:05")))
+	_ = m.store.UpsertNode(*target)
+	_ = m.store.RecordIPStart(*target, "定时轮换 EIP 新 IP")
+	m.Emit("success", "reconciler", target.ID, fmt.Sprintf("定时轮换 [EIP热换] 完成: 节点 %s 出口 IP 已切换 %s -> %s (延迟 %dms，下次轮换 %s)", target.Name, oldIP, newIP, rtt, nextAt.Format("15:04:05")))
 	return nil
 }
 
-func (m *Manager) rotateByRecreateVM(ctx context.Context, cfg model.PoolConfig, target model.Node) error {
-	m.Emit("info", "reconciler", target.ID, fmt.Sprintf("定时轮换 [先建后毁]: 为节点 %s (%s) 拉起替代新机 (Surge+1，保持服务 0 中断)...", target.Name, target.PublicIP))
-
+func (m *Manager) replaceNodeMakeBeforeBreak(ctx context.Context, cfg model.PoolConfig, target model.Node, isBanTriggered bool, reasonPrefix string) (*model.Node, error) {
 	acc, err := m.pickRotationAccount(target)
 	if err != nil {
-		m.backoffNodeRotation(cfg, target, err)
-		return err
+		return nil, err
 	}
 
 	// Tell ReconcileOnce to allow 1 temporary surge node so it never scales down during replacement
@@ -307,17 +327,40 @@ func (m *Manager) rotateByRecreateVM(ctx context.Context, cfg model.PoolConfig, 
 		m.reconcileMu.Unlock()
 	}()
 
-	// Step 1: Provision replacement VM inheriting target's Priority slot (minimizes dst-ip-hash/priority churn)
-	newNode, err := m.provisionNodeWithPriority(ctx, cfg, *acc, target.Priority, nil)
+	// Step 1: Provision replacement VM inheriting target's Priority AND Region slot
+	// (only joins OutboundPool after TCP readiness probe passes)
+	regionOverride := ""
+	if trimmed := strings.TrimSpace(target.Region); trimmed != "" {
+		if acc.ID == target.AccountID || accountSupportsRegion(*acc, trimmed) {
+			regionOverride = trimmed
+		}
+	}
+	newNode, err := m.provisionNodeWithOptions(ctx, cfg, *acc, target.Priority, regionOverride, nil)
+	if err != nil {
+		return nil, err
+	}
+
+	// Step 2: Persist BanCount on old node if ban-triggered so TerminateNodeWithDrain records "banned" IP history
+	if isBanTriggered {
+		_ = m.store.UpsertNode(target)
+	}
+
+	// Step 3: New node is now StatusActive and live in OutboundPool; gracefully drain & destroy old node
+	drainTimeout := rotationDrainDuration(cfg)
+	_ = m.TerminateNodeWithDrain(ctx, target.ID, fmt.Sprintf("%s (由 %s 接管)", reasonPrefix, newNode.Name), drainTimeout)
+	return newNode, nil
+}
+
+func (m *Manager) rotateByRecreateVM(ctx context.Context, cfg model.PoolConfig, target model.Node) error {
+	m.Emit("info", "reconciler", target.ID, fmt.Sprintf("定时轮换 [先建后毁]: 为节点 %s (%s) 拉起替代新机 (Surge+1，保持服务 0 中断)...", target.Name, target.PublicIP))
+
+	newNode, err := m.replaceNodeMakeBeforeBreak(ctx, cfg, target, false, "定时轮换先建后毁替换")
 	if err != nil {
 		m.Emit("error", "reconciler", target.ID, fmt.Sprintf("定时轮换 [先建后毁] 替代节点拉起失败 (%v)，保留旧节点 %s 继续服务 (安全回滚)", err, target.Name))
 		m.backoffNodeRotation(cfg, target, err)
 		return err
 	}
 
-	// Step 2: New node is now StatusActive and live in OutboundPool; gracefully drain & destroy old node
-	drainTimeout := rotationDrainDuration(cfg)
-	_ = m.TerminateNodeWithDrain(ctx, target.ID, fmt.Sprintf("定时轮换先建后毁替换 (由 %s 接管)", newNode.Name), drainTimeout)
 	m.Emit("success", "reconciler", newNode.ID, fmt.Sprintf("定时轮换 [先建后毁] 完成: 新节点 %s (%s) 已接管槽位，旧节点 %s 已安全销毁", newNode.Name, newNode.PublicIP, target.Name))
 	return nil
 }
@@ -341,6 +384,18 @@ func (m *Manager) pickRotationAccount(target model.Node) (*model.CloudAccount, e
 		return nil, fmt.Errorf("no enabled cloud accounts available for rotation")
 	}
 	nodes, _ := m.store.ListNodes(false)
+	// If original account was disabled, prefer another enabled account that supports target.Region
+	if targetRegion := strings.TrimSpace(target.Region); targetRegion != "" {
+		if picked, anyConfigured := pickAccountForRegion(enabled, nodes, targetRegion); picked != nil {
+			return picked, nil
+		} else if anyConfigured {
+			for i := range enabled {
+				if accountSupportsRegion(enabled[i], targetRegion) {
+					return &enabled[i], nil
+				}
+			}
+		}
+	}
 	if picked := pickWeightedAccount(enabled, nodes); picked != nil {
 		return picked, nil
 	}
@@ -356,10 +411,19 @@ func (m *Manager) backoffNodeRotation(cfg model.PoolConfig, target model.Node, r
 	target.NextRotateAt = &nextAt
 	target.LastError = fmt.Sprintf("轮换回退重试: %v", rotErr)
 
-	// If target was drained before an EIP-swap failure, restore it to active pool if still reachable
+	// If target was drained before an EIP-swap failure, restore it to active pool only if still reachable
 	if target.Status == model.StatusDraining {
-		target.Status = model.StatusActive
-		_ = m.pool.AddOrReplace(target)
+		if rtt, ok := probeNodeReadiness(context.Background(), target, 2, 300*time.Millisecond); ok {
+			target.Status = model.StatusActive
+			target.LatencyMs = rtt
+			if m.pool.AddOrReplace(target) == nil {
+				if slot := m.pool.Get(target.ID); slot != nil {
+					slot.SetLatencyMs(rtt)
+				}
+			}
+		} else {
+			target.Status = model.StatusTainted
+		}
 	}
 	_ = m.store.UpsertNode(target)
 }

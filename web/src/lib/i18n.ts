@@ -175,7 +175,25 @@ export const translations = {
       defaultRoute: '默认路由:',
       emptyTitle: '当前代理池无运行节点',
       emptyDesc:
-        '在左侧调大「期望维持节点数 (N)」后，Reconciler 将自动拉起多云节点并热加载 sing-box Outbound。',
+        '点击「新增节点」选择云账号与目标地域，即可按指定地域创建代理节点并热加载 sing-box Outbound。',
+      addNodeBtn: '新增节点',
+      addNodeTitle: '新增代理节点（指定地域）',
+      addNodeDesc:
+        '选择云账号与目标地域后创建节点；每个槽位的地域将被长期保留，后续定时轮换、换 IP 重建或故障补位均维持原地域。',
+      addNodeAccountLabel: '云账号',
+      addNodeAccountAuto: '自动按所选地域匹配权重',
+      addNodeRegionLabel: '目标地域（Region）',
+      addNodeRegionPlaceholder: '点选下方已配置地域或输入地域代码，如 ap-guangzhou',
+      addNodeCountLabel: '新增数量',
+      addNodePinHint: '地域槽位绑定：已有广州节点替换仍为广州，新增上海节点替换仍为上海。',
+      addNodeNoAccounts: '当前没有已启用的云账号，请先在「多云凭证」页面添加并启用账号。',
+      addNodeSubmit: (count: number, region: string) =>
+        region ? `创建 ${count} 台 · ${region}` : `创建 ${count} 台节点`,
+      deleteDialogTitle: (name: string) => `销毁节点 ${name}`,
+      deleteDialogDesc: (region: string) =>
+        `当前节点位于 ${region || '默认地域'}。你可以直接移除该节点并减少期望规模，或在同地域销毁重建新实例。`,
+      deleteRemoveShrinkBtn: '移除节点（规模 -1）',
+      deleteRebuildSameRegionBtn: '同地域销毁重建',
     },
     tun: {
       title: 'TUN 透明代理虚拟网卡 (Clash 和平共存架构)',
@@ -468,6 +486,9 @@ export const translations = {
       previewFailed: (msg: string) => `拉取模板失败: ${msg}`,
       poolScaled: (n: number) => `期望节点规模已调整为 ${n} 台`,
       scaleFailed: (msg: string) => `扩缩容失败: ${msg}`,
+      nodesAdded: (count: number, region: string, desired: number) =>
+        `已新增 ${count} 台节点（地域: ${region}），当前期望规模 ${desired} 台`,
+      addNodesFailed: (msg: string) => `新增节点失败: ${msg}`,
       configSaved: '代理池策略已保存并生效',
       configSaveFailed: (msg: string) => `保存策略失败: ${msg}`,
       priorityUpdated: '节点调度优先级已更新',
@@ -476,7 +497,8 @@ export const translations = {
       ipSwapFailed: (msg: string) => `换 IP 失败: ${msg}`,
       banRotated: '已标记蓝队封禁并触发节点换血',
       banRotateFailed: (msg: string) => `封禁换血失败: ${msg}`,
-      nodeDeleted: '节点已进入优雅下线并销毁',
+      nodeDeleted: '节点已进入优雅下线，正在同地域重建替换',
+      nodeRemoved: '节点已优雅下线并移除（规模 -1）',
       nodeDeleteFailed: (msg: string) => `销毁节点失败: ${msg}`,
       emergencyDestroyed: (n: number) => `紧急清场完成：已销毁 ${n} 个托管节点`,
       emergencyFailed: (msg: string) => `紧急销毁失败: ${msg}`,
@@ -616,7 +638,26 @@ export const translations = {
       defaultRoute: 'Default Route:',
       emptyTitle: 'No running nodes in pool',
       emptyDesc:
-        'Increase "Desired Nodes (N)" on the left so the Reconciler provisions multi-cloud nodes and hot-loads sing-box outbounds.',
+        'Click "Add Node" to pick a cloud account and target region, provisioning nodes and hot-loading sing-box outbounds.',
+      addNodeBtn: 'Add Node',
+      addNodeTitle: 'Add Proxy Nodes (Select Region)',
+      addNodeDesc:
+        'Choose a cloud account and target region. Each node slot stays pinned to its region across scheduled rotations, IP swaps, and auto-replacements.',
+      addNodeAccountLabel: 'Cloud Account',
+      addNodeAccountAuto: 'Auto-match by selected region & weight',
+      addNodeRegionLabel: 'Target Region',
+      addNodeRegionPlaceholder: 'Pick a configured region below or enter a region code, e.g. ap-guangzhou',
+      addNodeCountLabel: 'Node Count',
+      addNodePinHint:
+        'Region-pinned slots: existing nodes keep their original region on replacement; newly added nodes keep the region selected here.',
+      addNodeNoAccounts: 'No enabled cloud accounts. Add and enable an account in Multi-Cloud Accounts first.',
+      addNodeSubmit: (count: number, region: string) =>
+        region ? `Add ${count} · ${region}` : `Add ${count} Node(s)`,
+      deleteDialogTitle: (name: string) => `Terminate Node ${name}`,
+      deleteDialogDesc: (region: string) =>
+        `This node is in ${region || 'default region'}. Choose whether to permanently remove it (shrink pool by 1) or rebuild a replacement in the same region.`,
+      deleteRemoveShrinkBtn: 'Remove & Shrink (-1)',
+      deleteRebuildSameRegionBtn: 'Rebuild in Same Region',
     },
     tun: {
       title: 'TUN Virtual NIC (Clash-Coexistence Architecture)',
@@ -911,6 +952,9 @@ export const translations = {
       previewFailed: (msg: string) => `Fetch templates failed: ${msg}`,
       poolScaled: (n: number) => `Desired pool size updated to ${n}`,
       scaleFailed: (msg: string) => `Scale failed: ${msg}`,
+      nodesAdded: (count: number, region: string, desired: number) =>
+        `Added ${count} node(s) in ${region} (desired pool size: ${desired})`,
+      addNodesFailed: (msg: string) => `Add nodes failed: ${msg}`,
       configSaved: 'Pool policy saved and hot-applied',
       configSaveFailed: (msg: string) => `Save policy failed: ${msg}`,
       priorityUpdated: 'Node scheduling priority updated',
@@ -919,7 +963,8 @@ export const translations = {
       ipSwapFailed: (msg: string) => `IP swap failed: ${msg}`,
       banRotated: 'Node marked banned and rotation triggered',
       banRotateFailed: (msg: string) => `Ban rotation failed: ${msg}`,
-      nodeDeleted: 'Node draining and terminating',
+      nodeDeleted: 'Node draining — rebuilding replacement in the same region',
+      nodeRemoved: 'Node drained and removed (pool size -1)',
       nodeDeleteFailed: (msg: string) => `Delete node failed: ${msg}`,
       emergencyDestroyed: (n: number) => `Emergency destroy complete: ${n} nodes terminated`,
       emergencyFailed: (msg: string) => `Emergency destroy failed: ${msg}`,

@@ -65,12 +65,13 @@ flowchart TD
 
 - **三種輪換策略（左側 **協定與風控** 頁面可隨時熱切換）**：
   - `auto`（推薦，自適應雙模）：當活躍節點數 `≥ 2` 時走 **排空 + EIP 熱換**（無雙倍機器重疊費、2~5 秒完成）；當活躍節點數 `= 1` 或 EIP 換綁失敗時，自動升級為 **先建後毀（Make-Before-Break, Surge+1）**，徹底消除斷網空窗。
-  - `swap-eip`（僅換 EIP）：最低成本模式，換綁失敗時自動回退至先建後毀。
+  - `swap-eip`（僅換 EIP）：最低成本模式；當活躍節點數 `= 1` 或 EIP 換綁/探活失敗時自動升級/回退至先建後毀，避免單節點斷流。
   - `recreate-vm`（強制先建後毀）：每次均拉起全新雲主機並銷毀舊機，適用於需要徹底重設主機環境的場景。
 - **連線不斷保障機制**：
-  1. **完整 TCP + UDP 優雅排空**：HTTP / HTTPS / SOCKS5 TCP、SOCKS5 UDP 與 TUN TCP/UDP 均計入節點 `ActiveConns`，節點進入 `Draining` 後不再接收新請求，等待存量短連線自然結束後再切換或銷毀（超過 `RotationDrainTimeoutSec` 上限的超長連線才會強制斷開並由用戶端重連新節點）。
-  2. **建連階段失敗自動切節點重試**：在尚未向用戶端回寫資料前若 `DialTCP` 撞上切換瞬間，閘道自動切換至另一活躍節點重試 1 次，消除切換毛刺。
-  3. **槽位優先權繼承 & Reaper 防誤殺**：先建後毀的新節點繼承舊節點 `Priority` 以降低 `dst-ip-hash` / `priority` 路由抖動；`Reconciler` 識別臨時 `Surge` 節點防誤縮容，`Reaper` 保護正在 `Draining` 的節點不被提前回收。
+  1. **完整 TCP + UDP 優雅排空 & 單節點手動換 IP 防斷流**：HTTP / HTTPS / SOCKS5 TCP、SOCKS5 UDP 與 TUN TCP/UDP 均計入節點 `ActiveConns`，節點進入 `Draining` 後不再接收新請求，等待存量短連線自然結束後再切換或銷毀（超過 `RotationDrainTimeoutSec` 上限的超長連線才會強制斷開並由用戶端重連新節點）；**手動「換 IP / 封禁換血」**在僅剩 1 台活躍節點時同樣自動走 `Surge+1` 先建後毀，多節點時先優雅排空再換 EIP。
+  2. **先探活再入池（Readiness Gate）**：新建雲主機與 EIP 熱換後的新 IP 必須先通過 TCP 連接埠探活就緒後才會掛入 `OutboundPool` 參與調度，`StatusChecking` 階段絕不承接線上流量。
+  3. **TCP 延遲交握校驗 + UDP 故障轉移與自癒**：`dialTCPWithFailover` 在回傳給用戶端前主動刷出 `sing-box`/`smux` 延遲交握以精準辨識失效節點並自動切換重試 1 次；SOCKS5 UDP 與 TUN UDP 同樣支援建連 failover 重試及失效工作階段自動驅逐重建。
+  4. **槽位地域與優先權雙繼承 & Reconciler / Reaper 防誤操作**：新增節點支援在介面或 API (`POST /api/v1/nodes`) 由使用者明確指定目標地域與雲帳號；先建後毀輪換、故障熔斷補位及手動重建的新節點均嚴格繼承舊節點的 `Region` 與 `Priority`；`Reconciler` 同時識別臨時 `Surge` 與原地 `Swapping` 節點防止誤擴縮容，`Reaper` 保護正在 `Draining` 的節點不被提前回收。
 
 ---
 

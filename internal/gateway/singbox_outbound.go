@@ -32,6 +32,7 @@ type OutboundSlot struct {
 	ErrorsCount atomic.Int64
 	latencyMs   atomic.Int64
 	maxActive   atomic.Int64
+	ready       atomic.Bool
 	draining    atomic.Bool
 }
 
@@ -57,13 +58,12 @@ func (s *OutboundSlot) ListenUDP(ctx context.Context, addr string) (net.PacketCo
 	return s.Outbound.ListenPacket(ctx, dest)
 }
 
-// ProbeTCPPort verifies reachability of the cloud node's sing-box listener port and measures RTT.
-func (s *OutboundSlot) ProbeTCPPort(ctx context.Context) (int64, error) {
-	host := s.Node.DialHost
-	if host == "" {
-		host = s.Node.PublicIP
+// ProbeTCPPort verifies TCP reachability of host:port and measures RTT in milliseconds.
+func ProbeTCPPort(ctx context.Context, host string, port int) (int64, error) {
+	if host == "" || port <= 0 {
+		return 0, fmt.Errorf("invalid probe target %s:%d", host, port)
 	}
-	addr := net.JoinHostPort(host, fmt.Sprintf("%d", s.Node.ListenPort))
+	addr := net.JoinHostPort(host, fmt.Sprintf("%d", port))
 	start := time.Now()
 	d := net.Dialer{Timeout: 3 * time.Second}
 	conn, err := d.DialContext(ctx, "tcp", addr)
@@ -76,6 +76,15 @@ func (s *OutboundSlot) ProbeTCPPort(ctx context.Context) (int64, error) {
 		ms = 1
 	}
 	return ms, nil
+}
+
+// ProbeTCPPort verifies reachability of the cloud node's sing-box listener port and measures RTT.
+func (s *OutboundSlot) ProbeTCPPort(ctx context.Context) (int64, error) {
+	host := s.Node.DialHost
+	if host == "" {
+		host = s.Node.PublicIP
+	}
+	return ProbeTCPPort(ctx, host, s.Node.ListenPort)
 }
 
 func (s *OutboundSlot) Close() {
@@ -180,12 +189,21 @@ func (p *OutboundPool) UpdatePriority(nodeID string, priority int) {
 	}
 }
 
+func (p *OutboundPool) MarkReady(nodeID string) {
+	p.mu.Lock()
+	if s, ok := p.slots[nodeID]; ok {
+		s.Node.Status = model.StatusActive
+		s.ready.Store(true)
+	}
+	p.mu.Unlock()
+}
+
 func (p *OutboundPool) ActiveSlots() []*OutboundSlot {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	out := make([]*OutboundSlot, 0, len(p.slots))
 	for _, s := range p.slots {
-		if !s.draining.Load() {
+		if s.ready.Load() && !s.draining.Load() {
 			out = append(out, s)
 		}
 	}
@@ -342,6 +360,7 @@ func buildSingBoxSlot(node model.Node, cfg model.PoolConfig, bindIface string) (
 		Outbound: ob,
 		Limiter:  lim,
 	}
+	slot.ready.Store(node.Status == "" || node.Status == model.StatusActive)
 	slot.maxActive.Store(int64(maxInt(cfg.MaxActiveConnPerNode, 1)))
 	return slot, nil
 }

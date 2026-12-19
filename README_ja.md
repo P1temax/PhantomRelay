@@ -65,12 +65,13 @@ flowchart TD
 
 - **3 つのローテーションモード（サイドバー → **プロトコル設定** でホット切替可能）**：
   - `auto`（推奨・自適応ハイブリッド）：`稼働ノード ≥ 2` の場合は **ドレイン + EIP ホットスワップ**（二重 VM 課金なし・2〜5 秒で切替）、`稼働ノード = 1` または EIP 切替失敗時は自動的に **Make-Before-Break (`Surge+1`)** へ昇格し通信断をゼロにします。
-  - `swap-eip`（EIP 優先）：最小コストの IP ローテーション。EIP エラー時は Make-Before-Break へ自動フォールバックします。
+  - `swap-eip`（EIP 優先）：最小コストの IP ローテーション。`稼働ノード = 1` または EIP 切替・疎通確認エラー時は自動的に Make-Before-Break へ昇格／フォールバックし、単一ノード時の通信断を防ぎます。
   - `recreate-vm`（常に VM 再作成）：毎回新しいインスタンスへ完全置換します。
 - **通信継続ガード**：
-  1. **TCP + UDP グレースフル・ドレイン**：HTTP / HTTPS / SOCKS5 TCP、SOCKS5 UDP、TUN TCP/UDP をすべて `ActiveConns` で追跡し、`Draining` 中は新規受付を停止して既存フローの完了を待機します。
-  2. **Dial 段階の自動フェイルオーバー**：クライアントへ応答を書き込む前に `DialTCP` が失敗した場合、別の正常ノードへ自動的に 1 回リトライします。
-  3. **Priority 継承 & Reaper 保護**：代替 VM が旧ノードの `Priority` を継承してルーティング揺れを最小化し、`Reconciler` と `Reaper` が `Surge` / `Draining` ノードを誤破棄しないよう保護します。
+  1. **TCP + UDP グレースフル・ドレイン & 単一ノード手動切替保護**：HTTP / HTTPS / SOCKS5 TCP、SOCKS5 UDP、TUN TCP/UDP をすべて `ActiveConns` で追跡し、`Draining` 中は新規受付を停止して既存フローの完了を待機します。手動の **IP 切替 / ブロック時ローテーション** も、単一ノード時は自動で `Surge+1` Make-Before-Break を採用し、複数ノード時はドレイン後に EIP 切替を行います。
+  2. **疎通確認後のプール投入（Readiness Gate）**：新規 VM や EIP 切替後の新 IP は TCP ポート疎通確認に合格してから `OutboundPool` に公開されるため、未準備の `StatusChecking` ノードへトラフィックが流れることはありません。
+  3. **TCP 遅延ハンドシェイク検証 & UDP フェイルオーバー**：`dialTCPWithFailover` は返却前に `sing-box`/`smux` の遅延ハンドシェイクを即時フラッシュして障害ノードを検知し別ノードへ自動リトライします。SOCKS5 UDP・TUN UDP もフェイルオーバー再試行と古いセッションの自動回収に対応します。
+  4. **リージョン固定 & Priority 継承 + Reconciler / Reaper 保護**：新規ノードは UI または `POST /api/v1/nodes` で対象リージョンとアカウントを明示指定でき、定時交代・障害自動復旧・手動置換の代替 VM は旧ノードの `Region` と `Priority` を厳密に継承します。`Reconciler` は `Surge` / `Swapping` 中のノードを認識して誤った増減を防止、`Reaper` は `Draining` ノードを誤破棄から保護します。
 
 ---
 

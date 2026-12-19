@@ -159,12 +159,20 @@ interface PhantomRelayState {
   startTUN: () => Promise<void>
   stopTUN: () => Promise<void>
   elevateSidecarForTUN: () => Promise<void>
-  scalePool: (desiredReplicas: number) => Promise<void>
+  scalePool: (
+    desiredReplicas: number,
+    opts?: { region?: string; account_id?: string },
+  ) => Promise<void>
+  addNodes: (req: {
+    account_id?: string
+    region: string
+    count: number
+  }) => Promise<boolean>
   updateConfig: (cfg: PoolConfig) => Promise<void>
   reorderNodes: (orderedNodes: ProxyNode[]) => Promise<void>
   swapNodeIP: (nodeId: string) => Promise<void>
   banRotateNode: (nodeId: string) => Promise<void>
-  deleteNode: (nodeId: string) => Promise<void>
+  deleteNode: (nodeId: string, shrink?: boolean) => Promise<void>
   emergencyDestroyAll: () => Promise<void>
   runReaper: () => Promise<void>
   saveAccount: (acc: Partial<CloudAccount>) => Promise<void>
@@ -595,16 +603,40 @@ export const usePhantomRelayStore = create<PhantomRelayState>((set, get) => ({
     }
   },
 
-  scalePool: async (desiredReplicas) => {
+  scalePool: async (desiredReplicas, opts) => {
     const t = getMessages(get().resolvedLanguage).toast
     try {
       await apiFetch('/api/v1/pool/scale', {
         method: 'POST',
-        body: JSON.stringify({ desired_replicas: desiredReplicas }),
+        body: JSON.stringify({
+          desired_replicas: desiredReplicas,
+          ...(opts?.region ? { region: opts.region } : {}),
+          ...(opts?.account_id ? { account_id: opts.account_id } : {}),
+        }),
       })
       get().pushToast(t.poolScaled(desiredReplicas), 'success')
     } catch (e) {
       get().pushToast(t.scaleFailed((e as Error).message), 'destructive')
+    }
+  },
+
+  addNodes: async (req) => {
+    const t = getMessages(get().resolvedLanguage).toast
+    try {
+      const res = await apiFetch<{
+        ok: boolean
+        added: number
+        region: string
+        desired_replicas: number
+      }>('/api/v1/nodes', {
+        method: 'POST',
+        body: JSON.stringify(req),
+      })
+      get().pushToast(t.nodesAdded(res.added, res.region, res.desired_replicas), 'success')
+      return true
+    } catch (e) {
+      get().pushToast(t.addNodesFailed((e as Error).message), 'destructive')
+      return false
     }
   },
 
@@ -671,11 +703,13 @@ export const usePhantomRelayStore = create<PhantomRelayState>((set, get) => ({
     }
   },
 
-  deleteNode: async (nodeId) => {
+  deleteNode: async (nodeId, shrink = true) => {
     const t = getMessages(get().resolvedLanguage).toast
     try {
-      await apiFetch(`/api/v1/nodes/${nodeId}`, { method: 'DELETE' })
-      get().pushToast(t.nodeDeleted, 'default')
+      await apiFetch(`/api/v1/nodes/${nodeId}?shrink=${shrink ? 'true' : 'false'}`, {
+        method: 'DELETE',
+      })
+      get().pushToast(shrink ? t.nodeRemoved : t.nodeDeleted, 'default')
     } catch (e) {
       get().pushToast(t.nodeDeleteFailed((e as Error).message), 'destructive')
     }

@@ -309,8 +309,10 @@ func (g *MixedGateway) selectAndAcquireExcluding(directive RouteDirective, targe
 	return nil, errors.New("all active nodes reached per-node concurrency/rate ceiling")
 }
 
-// dialTCPWithFailover selects a healthy slot, dials targetAddr, and if dial fails
-// (e.g. during a node rotation boundary) retries once on a different active slot.
+// dialTCPWithFailover selects a healthy slot, dials targetAddr (and flushes any
+// lazy sing-box/sing-mux handshake so dead nodes are detected before returning),
+// and if dial or handshake fails (e.g. during a node rotation boundary) retries
+// once on a different active slot.
 // When err == nil, caller owns slot.Limiter.ReleaseConn() and remote.Close().
 // When err != nil, no limiter slot is held; the returned slot (if non-nil) is the last attempted slot for audit logging.
 func (g *MixedGateway) dialTCPWithFailover(parentCtx context.Context, directive RouteDirective, targetAddr string, timeout time.Duration) (*OutboundSlot, net.Conn, error) {
@@ -333,6 +335,20 @@ func (g *MixedGateway) dialTCPWithFailover(parentCtx context.Context, directive 
 		remote, dialErr := slot.DialTCP(dialCtx, targetAddr)
 		cancel()
 		if dialErr == nil {
+			// Flush sing-box/sing-mux early-data StreamRequest immediately so:
+			// 1. Dead/rotating nodes fail here and trigger failover instead of failing on first client Write;
+			// 2. Server-first banner protocols (SSH/SMTP/MySQL) and TCP port scanners never stall.
+			if hs, ok := remote.(interface{ NeedHandshake() bool }); ok && hs.NeedHandshake() {
+				_ = remote.SetWriteDeadline(time.Now().Add(timeout))
+				_, dialErr = remote.Write(nil)
+				_ = remote.SetWriteDeadline(time.Time{})
+				if dialErr != nil {
+					_ = remote.Close()
+					remote = nil
+				}
+			}
+		}
+		if dialErr == nil {
 			return slot, remote, nil
 		}
 
@@ -343,6 +359,43 @@ func (g *MixedGateway) dialTCPWithFailover(parentCtx context.Context, directive 
 		lastErr = dialErr
 
 		// Do not retry if the parent context itself was cancelled.
+		if parentCtx.Err() != nil {
+			break
+		}
+	}
+	return lastSlot, nil, lastErr
+}
+
+// listenUDPWithFailover selects a healthy slot, opens a UDP PacketConn, and if
+// it fails (e.g. during a node rotation boundary) retries once on a different active slot.
+// When err == nil, caller owns slot.Limiter.ReleaseConn() and pconn.Close().
+func (g *MixedGateway) listenUDPWithFailover(parentCtx context.Context, directive RouteDirective, targetAddr string, timeout time.Duration) (*OutboundSlot, net.PacketConn, error) {
+	exclude := make(map[string]struct{}, 2)
+	var lastSlot *OutboundSlot
+	var lastErr error
+
+	for attempt := 0; attempt < 2; attempt++ {
+		slot, selErr := g.selectAndAcquireExcluding(directive, targetAddr, exclude)
+		if selErr != nil {
+			if attempt == 0 {
+				return nil, nil, selErr
+			}
+			return lastSlot, nil, lastErr
+		}
+
+		dialCtx, cancel := context.WithTimeout(parentCtx, timeout)
+		pconn, listenErr := slot.ListenUDP(dialCtx, targetAddr)
+		cancel()
+		if listenErr == nil {
+			return slot, pconn, nil
+		}
+
+		slot.ErrorsCount.Add(1)
+		slot.Limiter.ReleaseConn()
+		exclude[slot.Node.ID] = struct{}{}
+		lastSlot = slot
+		lastErr = listenErr
+
 		if parentCtx.Err() != nil {
 			break
 		}
@@ -660,22 +713,19 @@ func (g *MixedGateway) handleSOCKS5UDPAssociate(tcpConn net.Conn, directive Rout
 		}
 
 		dstHost, _, _ := net.SplitHostPort(dstAddr)
-		sessMu.Lock()
-		sess, ok := sessions[dstHost]
-		sessMu.Unlock()
-
-		if !ok {
-			slot, selErr := g.selectAndAcquire(directive, dstAddr)
-			if selErr != nil || slot == nil {
-				continue
+		evictSession := func(host string, target *udpPeerSession) {
+			sessMu.Lock()
+			if cur, exists := sessions[host]; exists && cur == target {
+				delete(sessions, host)
 			}
-			dialCtx, dialCancel := context.WithTimeout(ctx, time.Duration(maxInt(cfg.DialTimeoutSec, 3))*time.Second)
-			pconn, lErr := slot.ListenUDP(dialCtx, dstAddr)
-			dialCancel()
-			if lErr != nil {
-				slot.ErrorsCount.Add(1)
-				slot.Limiter.ReleaseConn()
-				continue
+			sessMu.Unlock()
+			closeSession(target)
+		}
+		openSession := func() *udpPeerSession {
+			timeout := time.Duration(maxInt(cfg.DialTimeoutSec, 3)) * time.Second
+			slot, pconn, lErr := g.listenUDPWithFailover(ctx, directive, dstAddr, timeout)
+			if lErr != nil || slot == nil {
+				return nil
 			}
 			recID := uuid.NewString()[:8]
 			now := time.Now()
@@ -683,10 +733,10 @@ func (g *MixedGateway) handleSOCKS5UDPAssociate(tcpConn net.Conn, directive Rout
 			if _, portStr, err := net.SplitHostPort(dstAddr); err == nil && portStr == "53" {
 				protoHint = "dns"
 			}
-			sess = &udpPeerSession{recID: recID, started: now, slot: slot, pconn: pconn}
-			sess.lastUse.Store(now.Unix())
+			ps := &udpPeerSession{recID: recID, started: now, slot: slot, pconn: pconn}
+			ps.lastUse.Store(now.Unix())
 			sessMu.Lock()
-			sessions[dstHost] = sess
+			sessions[dstHost] = ps
 			sessMu.Unlock()
 
 			g.totalRequests.Add(1)
@@ -707,7 +757,8 @@ func (g *MixedGateway) handleSOCKS5UDPAssociate(tcpConn net.Conn, directive Rout
 			})
 
 			// Start reverse reader from sing-box PacketConn back to clientUDPAddr
-			go func(ps *udpPeerSession, cAddr *net.UDPAddr) {
+			go func(ps *udpPeerSession, host string, cAddr *net.UDPAddr) {
+				defer evictSession(host, ps)
 				rbuf := make([]byte, 65535)
 				for {
 					rn, rAddr, rErr := ps.pconn.ReadFrom(rbuf)
@@ -726,7 +777,19 @@ func (g *MixedGateway) handleSOCKS5UDPAssociate(tcpConn net.Conn, directive Rout
 					pkt := buildSocks5UDPPacket(rAddr.String(), rbuf[:rn])
 					_, _ = udpConn.WriteToUDP(pkt, cAddr)
 				}
-			}(sess, clientUDPAddr)
+			}(ps, dstHost, clientUDPAddr)
+			return ps
+		}
+
+		sessMu.Lock()
+		sess, ok := sessions[dstHost]
+		sessMu.Unlock()
+
+		if !ok {
+			sess = openSession()
+			if sess == nil {
+				continue
+			}
 		}
 
 		if !sess.slot.Limiter.AllowUDPPacket() {
@@ -736,6 +799,23 @@ func (g *MixedGateway) handleSOCKS5UDPAssociate(tcpConn net.Conn, directive Rout
 		destSocks := M.ParseSocksaddr(dstAddr)
 		if _, wErr := sess.pconn.WriteTo(payload, destSocks); wErr != nil {
 			sess.slot.ErrorsCount.Add(1)
+			// Evict stale session (e.g. bound to a rotated/drained node) and retry once on a fresh active slot
+			evictSession(dstHost, sess)
+			if fresh := openSession(); fresh != nil && fresh.slot.Limiter.AllowUDPPacket() {
+				fresh.lastUse.Store(time.Now().Unix())
+				if _, retryErr := fresh.pconn.WriteTo(payload, destSocks); retryErr != nil {
+					fresh.slot.ErrorsCount.Add(1)
+					evictSession(dstHost, fresh)
+				} else {
+					fresh.slot.BytesTx.Add(int64(len(payload)))
+					fresh.slot.UDPPackets.Add(1)
+					g.totalBytesTx.Add(int64(len(payload)))
+					g.ring.Update(fresh.recID, func(rec *model.ConnectionRecord) {
+						rec.BytesTx += int64(len(payload))
+						rec.DurationMs = time.Since(fresh.started).Milliseconds()
+					})
+				}
+			}
 		} else {
 			sess.slot.BytesTx.Add(int64(len(payload)))
 			sess.slot.UDPPackets.Add(1)

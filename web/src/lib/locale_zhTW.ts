@@ -115,7 +115,25 @@ export const zhTWTranslations: Translations = {
     defaultRoute: '預設路由:',
     emptyTitle: '目前代理池無執行節點',
     emptyDesc:
-      '在左側調大「期望維持節點數 (N)」後，Reconciler 將自動拉起多雲節點並熱載入 sing-box Outbound。',
+      '點擊「新增節點」選擇雲帳號與目標地域，即可依指定地域建立代理節點並熱載入 sing-box Outbound。',
+    addNodeBtn: '新增節點',
+    addNodeTitle: '新增代理節點（指定地域）',
+    addNodeDesc:
+      '選擇雲帳號與目標地域後建立節點；每個槽位的地域將長期保留，後續定時輪換、換 IP 重建或故障補位均維持原地域。',
+    addNodeAccountLabel: '雲帳號',
+    addNodeAccountAuto: '自動依所選地域配對權重',
+    addNodeRegionLabel: '目標地域（Region）',
+    addNodeRegionPlaceholder: '點選下方已設定地域或輸入地域代碼，如 ap-guangzhou',
+    addNodeCountLabel: '新增數量',
+    addNodePinHint: '地域槽位綁定：既有廣州節點替換仍為廣州，新增上海節點替換仍為上海。',
+    addNodeNoAccounts: '目前沒有已啟用的雲帳號，請先在「多雲憑證」頁面新增並啟用帳號。',
+    addNodeSubmit: (count: number, region: string) =>
+      region ? `建立 ${count} 台 · ${region}` : `建立 ${count} 台節點`,
+    deleteDialogTitle: (name: string) => `銷毀節點 ${name}`,
+    deleteDialogDesc: (region: string) =>
+      `目前節點位於 ${region || '預設地域'}。你可以直接移除該節點並縮減規模，或在同地域銷毀重建新執行個體。`,
+    deleteRemoveShrinkBtn: '移除節點（規模 -1）',
+    deleteRebuildSameRegionBtn: '同地域銷毀重建',
   },
   tun: {
     title: 'TUN 透明代理虛擬網卡 (Clash 和平共存架構)',
@@ -408,6 +426,9 @@ export const zhTWTranslations: Translations = {
     previewFailed: (msg: string) => `拉取範本失敗: ${msg}`,
     poolScaled: (n: number) => `期望節點規模已調整為 ${n} 台`,
     scaleFailed: (msg: string) => `擴縮容失敗: ${msg}`,
+    nodesAdded: (count: number, region: string, desired: number) =>
+      `已新增 ${count} 台節點（地域: ${region}），目前期望規模 ${desired} 台`,
+    addNodesFailed: (msg: string) => `新增節點失敗: ${msg}`,
     configSaved: '代理池策略已儲存並生效',
     configSaveFailed: (msg: string) => `儲存策略失敗: ${msg}`,
     priorityUpdated: '節點排程優先權已更新',
@@ -416,7 +437,8 @@ export const zhTWTranslations: Translations = {
     ipSwapFailed: (msg: string) => `換 IP 失敗: ${msg}`,
     banRotated: '已標記藍隊封鎖並觸發節點換血',
     banRotateFailed: (msg: string) => `封鎖換血失敗: ${msg}`,
-    nodeDeleted: '節點已進入優雅下線並銷毀',
+    nodeDeleted: '節點已進入優雅下線，正在同地域重建替換',
+    nodeRemoved: '節點已優雅下線並移除（規模 -1）',
     nodeDeleteFailed: (msg: string) => `銷毀節點失敗: ${msg}`,
     emergencyDestroyed: (n: number) => `緊急清場完成：已銷毀 ${n} 個託管節點`,
     emergencyFailed: (msg: string) => `緊急銷毀失敗: ${msg}`,

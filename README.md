@@ -65,12 +65,13 @@ flowchart TD
 
 - **Three Hot-Swappable Rotation Modes (Sidebar → **Protocol & Policy**)**:
   - `auto` (**Adaptive Hybrid, Recommended**): Uses **Drain + EIP Swap** when `active nodes ≥ 2` (zero double-VM overlap cost, 2–5s switch); automatically upgrades to **Make-Before-Break (`Surge+1`)** when `active nodes = 1` or when EIP swap fails/hits quota, guaranteeing zero outage windows.
-  - `swap-eip` (**Swap EIP First**): Lowest-cost IP rotation with automatic fallback to Make-Before-Break on cloud EIP errors.
+  - `swap-eip` (**Swap EIP First**): Lowest-cost IP rotation; automatically upgrades/falls back to Make-Before-Break when `active nodes = 1` or on EIP swap/readiness errors to prevent single-node outages.
   - `recreate-vm` (**Always Recreate VM**): Full Make-Before-Break host replacement on every cycle for complete host-level ephemerality.
 - **Connection Continuity Safeguards**:
-  1. **Full TCP + UDP Graceful Draining**: HTTP/HTTPS/SOCKS5 TCP, SOCKS5 UDP, and TUN TCP/UDP sessions are all tracked in per-node `ActiveConns`. Draining nodes stop accepting new flows and wait for active short-lived connections to finish naturally (only long-lived flows exceeding `RotationDrainTimeoutSec` are closed for client reconnect).
-  2. **Dial-Phase Failover Retry**: If `DialTCP` fails before any bytes are written to the client (e.g. racing with a rotation boundary), the gateway automatically retries once on another healthy node.
-  3. **Priority Slot Inheritance & Reaper Safety**: Replacement VMs inherit the retiring node's `Priority` to minimize `dst-ip-hash`/`priority` churn; `Reconciler` respects temporary `Surge` nodes to avoid premature scale-down, and `Reaper` skips `Draining` nodes.
+  1. **Full TCP + UDP Graceful Draining & Single-Node Manual Swap Protection**: HTTP/HTTPS/SOCKS5 TCP, SOCKS5 UDP, and TUN TCP/UDP sessions are all tracked in per-node `ActiveConns`. Draining nodes stop accepting new flows and wait for active short-lived connections to finish naturally (only long-lived flows exceeding `RotationDrainTimeoutSec` are closed for client reconnect). Manual **Swap IP / Ban-Rotate** also enforces `Surge+1` Make-Before-Break when only 1 active node exists, and drains cleanly before EIP swap when `N ≥ 2`.
+  2. **Readiness-Gated Routing**: Newly provisioned VMs and freshly swapped EIPs must pass TCP port readiness probing **before** entering `OutboundPool`, ensuring unready `StatusChecking` nodes never receive live traffic.
+  3. **TCP Lazy-Handshake & UDP Failover**: `dialTCPWithFailover` eagerly flushes `sing-box`/`smux` lazy handshakes before returning so dead or rotating nodes reliably trigger a 1-shot failover retry; SOCKS5 UDP and TUN UDP also perform failover retry and automatic eviction of stale rotated sessions.
+  4. **Region-Pinned & Priority Slot Inheritance + Reconciler / Reaper Safety**: New nodes can be explicitly provisioned into a user-selected region and cloud account via the UI or `POST /api/v1/nodes`; replacement VMs across scheduled rotations, fault auto-healing, and manual swaps strictly inherit both the retiring node's `Region` and `Priority`; `Reconciler` tracks both temporary `Surge` and in-place `Swapping` nodes to avoid premature scaling, and `Reaper` skips `Draining` nodes.
 
 ---
 

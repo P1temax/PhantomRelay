@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math/rand"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -19,6 +20,12 @@ import (
 
 type EventHook func(ev model.AuditEvent)
 
+type provisionIntent struct {
+	AccountID string
+	Region    string
+	Priority  int // < 0 means auto-assign next priority
+}
+
 // Manager orchestrates the desired-state Reconciler, active HealthChecker,
 // Lease Renewer, EIP rotation, and emergency teardown.
 type Manager struct {
@@ -31,22 +38,28 @@ type Manager struct {
 
 	onEvent EventHook
 
-	reconcileMu sync.Mutex
-	inFlight    int
-	surgeCount  int
-	rotateMu    sync.Mutex
-	rotating    bool
-	startedAt   time.Time
+	reconcileMu      sync.Mutex
+	inFlight         int
+	surgeCount       int
+	swappingCount    int
+	pendingSlots     []provisionIntent
+	replacedBadNodes map[string]bool
+	rotateMu         sync.Mutex
+	rotating         bool
+	rotatingNodes    map[string]bool
+	startedAt        time.Time
 }
 
 func NewManager(st *store.Store, reg *cloud.Registry, obPool *gateway.OutboundPool, gw *gateway.MixedGateway, onEvent EventHook) *Manager {
 	m := &Manager{
-		store:     st,
-		providers: reg,
-		pool:      obPool,
-		gw:        gw,
-		onEvent:   onEvent,
-		startedAt: time.Now(),
+		store:            st,
+		providers:        reg,
+		pool:             obPool,
+		gw:               gw,
+		onEvent:          onEvent,
+		replacedBadNodes: make(map[string]bool),
+		rotatingNodes:    make(map[string]bool),
+		startedAt:        time.Now(),
 	}
 	m.ipWatcher = NewPublicIPWatcher(m.handleLocalIPChanged)
 	m.reaper = NewReaper(st, reg, m.Emit)
@@ -204,8 +217,18 @@ func (m *Manager) restoreExistingNodes() {
 	}
 	cfg, _ := m.store.GetPoolConfig()
 	for _, n := range nodes {
-		// Local-sim nodes do not survive process restarts; mark destroyed so Reconciler spins fresh ones cleanly.
+		// Local-sim nodes do not survive process restarts; mark destroyed so Reconciler spins fresh ones cleanly,
+		// while preserving each node's region/account slot across restarts.
 		if n.Provider == model.ProviderLocalSim {
+			if n.Status != model.StatusDestroyed && n.Status != model.StatusFailed {
+				m.reconcileMu.Lock()
+				m.pendingSlots = append(m.pendingSlots, provisionIntent{
+					AccountID: n.AccountID,
+					Region:    n.Region,
+					Priority:  n.Priority,
+				})
+				m.reconcileMu.Unlock()
+			}
 			n.Status = model.StatusDestroyed
 			_ = m.store.UpsertNode(n)
 			_ = m.store.FinishIPRecord(n, n.PublicIP, "released", "进程重启释放", n.TotalConns, n.BytesTx, n.BytesRx)
@@ -241,31 +264,40 @@ func (m *Manager) restoreExistingNodes() {
 	}
 }
 
-func (m *Manager) resumeCheckingNode(node model.Node) {
-	if err := m.pool.AddOrReplace(node); err != nil {
-		node.Status = model.StatusFailed
-		node.LastError = fmt.Sprintf("重启恢复 Outbound 失败: %v", err)
-		_ = m.store.UpsertNode(node)
-		return
+func probeNodeReadiness(ctx context.Context, node model.Node, attempts int, interval time.Duration) (int64, bool) {
+	host := node.DialHost
+	if host == "" {
+		host = node.PublicIP
 	}
+	if attempts < 1 {
+		attempts = 1
+	}
+	for i := 0; i < attempts; i++ {
+		if ctx.Err() != nil {
+			return 0, false
+		}
+		if rtt, err := gateway.ProbeTCPPort(ctx, host, node.ListenPort); err == nil {
+			return rtt, true
+		}
+		if i+1 < attempts {
+			select {
+			case <-ctx.Done():
+				return 0, false
+			case <-time.After(interval):
+			}
+		}
+	}
+	return 0, false
+}
+
+func (m *Manager) resumeCheckingNode(node model.Node) {
 	attempts := 20
 	if time.Since(node.CreatedAt) > 5*time.Minute {
 		attempts = 3
 	}
-	var latMs int64
-	ready := false
-	for i := 0; i < attempts; i++ {
-		if slot := m.pool.Get(node.ID); slot != nil {
-			if rtt, err := slot.ProbeTCPPort(context.Background()); err == nil {
-				latMs = rtt
-				ready = true
-				break
-			}
-		}
-		time.Sleep(3 * time.Second)
-	}
+	// Probe TCP reachability BEFORE exposing the outbound slot to gateway routing
+	latMs, ready := probeNodeReadiness(context.Background(), node, attempts, 3*time.Second)
 	if !ready {
-		m.pool.DrainAndRemove(node.ID, 2*time.Second)
 		node.Status = model.StatusFailed
 		node.LastError = "重启后探活仍不可达，自动清理补位"
 		_ = m.store.UpsertNode(node)
@@ -280,6 +312,12 @@ func (m *Manager) resumeCheckingNode(node model.Node) {
 	if cfg.RotationEnabled && node.NextRotateAt == nil {
 		t := time.Now().Add(rotationIntervalDuration(cfg))
 		node.NextRotateAt = &t
+	}
+	if err := m.pool.AddOrReplace(node); err != nil {
+		node.Status = model.StatusFailed
+		node.LastError = fmt.Sprintf("重启恢复 Outbound 失败: %v", err)
+		_ = m.store.UpsertNode(node)
+		return
 	}
 	_ = m.store.UpsertNode(node)
 	_ = m.store.RecordIPStart(node, "重启恢复就绪")
@@ -371,13 +409,34 @@ func (m *Manager) ReconcileOnce(ctx context.Context) {
 		}
 	}
 
-	// Clean up tainted/failed nodes asynchronously
+	// Prune stale entries from replacedBadNodes and preserve region/account intents for newly failed/tainted nodes
+	liveIDs := make(map[string]struct{}, len(nodes))
+	for _, n := range nodes {
+		liveIDs[n.ID] = struct{}{}
+	}
+	for id := range m.replacedBadNodes {
+		if _, exists := liveIDs[id]; !exists {
+			delete(m.replacedBadNodes, id)
+		}
+	}
+
+	// Clean up tainted/failed nodes asynchronously and remember their exact region/account/priority for replacement
 	for _, bad := range taintedOrFailed {
+		if !m.replacedBadNodes[bad.ID] {
+			m.replacedBadNodes[bad.ID] = true
+			if bad.Region != "" || bad.AccountID != "" {
+				m.pendingSlots = append(m.pendingSlots, provisionIntent{
+					AccountID: bad.AccountID,
+					Region:    bad.Region,
+					Priority:  bad.Priority,
+				})
+			}
+		}
 		nodeCopy := bad
 		go m.TerminateNode(context.Background(), nodeCopy.ID, "节点异常/熔断自动清理")
 	}
 
-	current := len(healthyOrBooting) + m.inFlight
+	current := len(healthyOrBooting) + m.inFlight + m.swappingCount
 	desired := cfg.DesiredReplicas
 	if desired < 0 {
 		desired = 0
@@ -405,35 +464,286 @@ func (m *Manager) ReconcileOnce(ctx context.Context) {
 		projectedNodes := make([]model.Node, len(nodes), len(nodes)+deficit)
 		copy(projectedNodes, nodes)
 		for i := 0; i < deficit; i++ {
-			acc := pickWeightedAccount(enabledAccs, projectedNodes)
+			var intent provisionIntent
+			hasIntent := false
+			if len(m.pendingSlots) > 0 {
+				intent = m.pendingSlots[0]
+				m.pendingSlots = m.pendingSlots[1:]
+				hasIntent = true
+			}
+
+			var acc *model.CloudAccount
+			region := ""
+			priority := -1
+			if hasIntent {
+				if intent.Priority >= 0 {
+					priority = intent.Priority
+				}
+				region = strings.TrimSpace(intent.Region)
+				if intent.AccountID != "" {
+					acc = pickAccountByID(enabledAccs, projectedNodes, intent.AccountID)
+					if acc == nil && accountExistsIn(enabledAccs, intent.AccountID) {
+						// Account is enabled but temporarily at MaxInstances (e.g. failed node still terminating);
+						// keep the region-pinned intent queued for the next tick.
+						m.pendingSlots = append([]provisionIntent{intent}, m.pendingSlots...)
+						break
+					}
+				}
+				if acc == nil && region != "" {
+					var anyConfigured bool
+					acc, anyConfigured = pickAccountForRegion(enabledAccs, projectedNodes, region)
+					if acc == nil && anyConfigured {
+						m.pendingSlots = append([]provisionIntent{intent}, m.pendingSlots...)
+						break
+					}
+				}
+				if acc == nil {
+					// Original account/region no longer enabled; fall back so pool never permanently deadlocks
+					region = ""
+					acc = pickWeightedAccount(enabledAccs, projectedNodes)
+				}
+			} else {
+				acc = pickWeightedAccount(enabledAccs, projectedNodes)
+			}
 			if acc == nil {
 				break
 			}
+			if region == "" {
+				region = defaultRegionForAccount(*acc)
+			}
 			projectedNodes = append(projectedNodes, model.Node{
 				AccountID: acc.ID,
+				Region:    region,
 				Status:    model.StatusCreating,
 			})
 			m.inFlight++
-			go m.provisionNode(ctx, cfg, *acc)
+			go m.provisionNodeWithIntent(ctx, cfg, *acc, region, priority)
 		}
-	} else if len(healthyOrBooting) > desired+m.surgeCount {
-		// Graceful scale down: pick lowest priority (largest Priority value) or oldest active nodes.
-		// Respect m.surgeCount so temporary Make-Before-Break replacement nodes are never scaled down prematurely.
-		excess := len(healthyOrBooting) - (desired + m.surgeCount)
-		sort.Slice(healthyOrBooting, func(i, j int) bool {
-			if healthyOrBooting[i].Priority != healthyOrBooting[j].Priority {
-				return healthyOrBooting[i].Priority > healthyOrBooting[j].Priority
+	} else {
+		if len(m.pendingSlots) > 0 {
+			m.pendingSlots = nil
+		}
+		if len(healthyOrBooting) > desired+m.surgeCount {
+			// Graceful scale down: pick lowest priority (largest Priority value) or oldest active nodes.
+			// Respect m.surgeCount so temporary Make-Before-Break replacement nodes are never scaled down prematurely.
+			excess := len(healthyOrBooting) - (desired + m.surgeCount)
+			sort.Slice(healthyOrBooting, func(i, j int) bool {
+				if healthyOrBooting[i].Priority != healthyOrBooting[j].Priority {
+					return healthyOrBooting[i].Priority > healthyOrBooting[j].Priority
+				}
+				return healthyOrBooting[i].CreatedAt.Before(healthyOrBooting[j].CreatedAt)
+			})
+			for i := 0; i < excess && i < len(healthyOrBooting); i++ {
+				targetID := healthyOrBooting[i].ID
+				go m.TerminateNode(context.Background(), targetID, "缩容至用户期望副本数")
 			}
-			return healthyOrBooting[i].CreatedAt.Before(healthyOrBooting[j].CreatedAt)
-		})
-		for i := 0; i < excess && i < len(healthyOrBooting); i++ {
-			targetID := healthyOrBooting[i].ID
-			go m.TerminateNode(context.Background(), targetID, "缩容至用户期望副本数")
 		}
 	}
 }
 
-func (m *Manager) provisionNode(ctx context.Context, cfg model.PoolConfig, acc model.CloudAccount) {
+// AddNodes explicitly provisions count new nodes pinned to the user-selected region
+// (and optional cloud account), bumping DesiredReplicas atomically.
+func (m *Manager) AddNodes(ctx context.Context, accountID, region string, count int) (int, string, int, error) {
+	if count < 1 {
+		count = 1
+	}
+	if count > 20 {
+		count = 20
+	}
+	accountID = strings.TrimSpace(accountID)
+	region = strings.TrimSpace(region)
+
+	accounts, err := m.store.ListAccounts(true)
+	if err != nil {
+		return 0, "", 0, err
+	}
+	var enabledAccs []model.CloudAccount
+	for _, a := range accounts {
+		if a.Enabled {
+			enabledAccs = append(enabledAccs, a)
+		}
+	}
+	if len(enabledAccs) == 0 {
+		return 0, "", 0, fmt.Errorf("当前没有已启用的云账号，请先在多云凭证中启用至少一个账号")
+	}
+
+	m.reconcileMu.Lock()
+	nodes, err := m.store.ListNodes(false)
+	if err != nil {
+		m.reconcileMu.Unlock()
+		return 0, "", 0, err
+	}
+	counts := activeAccountCounts(nodes)
+	for _, p := range m.pendingSlots {
+		if p.AccountID != "" {
+			counts[p.AccountID]++
+		}
+	}
+
+	resolvedRegion := region
+	if accountID != "" {
+		var chosen *model.CloudAccount
+		for i := range enabledAccs {
+			if enabledAccs[i].ID == accountID {
+				chosen = &enabledAccs[i]
+				break
+			}
+		}
+		if chosen == nil {
+			m.reconcileMu.Unlock()
+			return 0, "", 0, fmt.Errorf("指定的云账号不存在或未启用")
+		}
+		if resolvedRegion == "" {
+			resolvedRegion = defaultRegionForAccount(*chosen)
+		}
+		if chosen.MaxInstances > 0 && counts[chosen.ID]+count > chosen.MaxInstances {
+			m.reconcileMu.Unlock()
+			return 0, "", 0, fmt.Errorf("云账号 %s 实例上限为 %d，当前已有 %d 台，无法再新增 %d 台", chosen.Name, chosen.MaxInstances, counts[chosen.ID], count)
+		}
+	} else {
+		if resolvedRegion == "" {
+			m.reconcileMu.Unlock()
+			return 0, "", 0, fmt.Errorf("请选择要创建节点的目标地域")
+		}
+		var matching []model.CloudAccount
+		for _, a := range enabledAccs {
+			if accountSupportsRegion(a, resolvedRegion) {
+				matching = append(matching, a)
+			}
+		}
+		if len(matching) == 0 {
+			m.reconcileMu.Unlock()
+			return 0, "", 0, fmt.Errorf("当前没有已启用的云账号配置了地域 %s", resolvedRegion)
+		}
+		remainingCap := 0
+		unlimited := false
+		for _, a := range matching {
+			if a.MaxInstances <= 0 {
+				unlimited = true
+				break
+			}
+			if rem := a.MaxInstances - counts[a.ID]; rem > 0 {
+				remainingCap += rem
+			}
+		}
+		if !unlimited && remainingCap < count {
+			m.reconcileMu.Unlock()
+			return 0, "", 0, fmt.Errorf("地域 %s 可用实例配额不足（剩余 %d 台，请求新增 %d 台）", resolvedRegion, remainingCap, count)
+		}
+	}
+
+	cfg, err := m.store.GetPoolConfig()
+	if err != nil {
+		m.reconcileMu.Unlock()
+		return 0, "", 0, err
+	}
+	if cfg.DesiredReplicas+count > 100 {
+		m.reconcileMu.Unlock()
+		return 0, "", 0, fmt.Errorf("期望节点总数不能超过 100 台")
+	}
+
+	cfg.DesiredReplicas += count
+	if err := m.store.SavePoolConfig(cfg); err != nil {
+		m.reconcileMu.Unlock()
+		return 0, "", 0, err
+	}
+	for i := 0; i < count; i++ {
+		m.pendingSlots = append(m.pendingSlots, provisionIntent{
+			AccountID: accountID,
+			Region:    resolvedRegion,
+			Priority:  -1,
+		})
+	}
+	m.reconcileMu.Unlock()
+
+	m.gw.UpdateConfig(cfg)
+	m.Emit("info", "reconciler", "", fmt.Sprintf("用户新增 %d 台节点 [目标地域: %s]，期望规模更新为 %d 台", count, resolvedRegion, cfg.DesiredReplicas))
+	go m.ReconcileOnce(context.Background())
+	go m.SyncRotationSchedules()
+	return count, resolvedRegion, cfg.DesiredReplicas, nil
+}
+
+// QueueScaleIntents records explicit region/account preferences when scaling up via /pool/scale,
+// or trims excess queued intents when scaling down.
+func (m *Manager) QueueScaleIntents(accountID, region string, delta int) {
+	accountID = strings.TrimSpace(accountID)
+	region = strings.TrimSpace(region)
+	m.reconcileMu.Lock()
+	defer m.reconcileMu.Unlock()
+	if delta > 0 && (accountID != "" || region != "") {
+		for i := 0; i < delta; i++ {
+			m.pendingSlots = append(m.pendingSlots, provisionIntent{
+				AccountID: accountID,
+				Region:    region,
+				Priority:  -1,
+			})
+		}
+	} else if delta < 0 && len(m.pendingSlots) > 0 {
+		keep := len(m.pendingSlots) + delta
+		if keep < 0 {
+			keep = 0
+		}
+		m.pendingSlots = m.pendingSlots[:keep]
+	}
+}
+
+// RemoveNodeAndShrink permanently removes a specific node and decrements DesiredReplicas by 1
+// so Reconciler does not spin up a replacement.
+func (m *Manager) RemoveNodeAndShrink(ctx context.Context, nodeID string) error {
+	m.reconcileMu.Lock()
+	nodes, err := m.store.ListNodes(false)
+	if err != nil {
+		m.reconcileMu.Unlock()
+		return err
+	}
+	var target *model.Node
+	for i := range nodes {
+		if nodes[i].ID == nodeID {
+			target = &nodes[i]
+			break
+		}
+	}
+	if target == nil || target.Status == model.StatusTerminating || target.Status == model.StatusDestroyed {
+		m.reconcileMu.Unlock()
+		return nil
+	}
+	if cfg, cfgErr := m.store.GetPoolConfig(); cfgErr == nil {
+		if cfg.DesiredReplicas > 0 {
+			cfg.DesiredReplicas--
+			_ = m.store.SavePoolConfig(cfg)
+			m.gw.UpdateConfig(cfg)
+		}
+		if cfg.DesiredReplicas == 0 {
+			m.pendingSlots = nil
+		}
+	}
+	m.reconcileMu.Unlock()
+	return m.TerminateNode(ctx, nodeID, "用户移除节点并缩容")
+}
+
+// DeleteNodeAndPreserveRegion terminates a manually deleted node while queueing its
+// original region/account/priority so the replacement spun by Reconciler stays in the same region.
+func (m *Manager) DeleteNodeAndPreserveRegion(ctx context.Context, nodeID string) error {
+	if nodes, err := m.store.ListNodes(false); err == nil {
+		for _, n := range nodes {
+			if n.ID == nodeID && n.Status != model.StatusTerminating && n.Status != model.StatusDestroyed {
+				if n.Region != "" || n.AccountID != "" {
+					m.reconcileMu.Lock()
+					m.pendingSlots = append(m.pendingSlots, provisionIntent{
+						AccountID: n.AccountID,
+						Region:    n.Region,
+						Priority:  n.Priority,
+					})
+					m.reconcileMu.Unlock()
+				}
+				break
+			}
+		}
+	}
+	return m.TerminateNode(ctx, nodeID, "用户手动销毁节点")
+}
+
+func (m *Manager) provisionNodeWithIntent(ctx context.Context, cfg model.PoolConfig, acc model.CloudAccount, regionOverride string, priorityOverride int) {
 	var once sync.Once
 	releaseInFlight := func() {
 		once.Do(func() {
@@ -445,13 +755,13 @@ func (m *Manager) provisionNode(ctx context.Context, cfg model.PoolConfig, acc m
 		})
 	}
 	defer releaseInFlight()
-	_, _ = m.provisionNodeWithPriority(ctx, cfg, acc, -1, releaseInFlight)
+	_, _ = m.provisionNodeWithOptions(ctx, cfg, acc, priorityOverride, regionOverride, releaseInFlight)
 }
 
-func (m *Manager) provisionNodeWithPriority(ctx context.Context, cfg model.PoolConfig, acc model.CloudAccount, priorityOverride int, onPersisted func()) (*model.Node, error) {
-	region := "cn-hangzhou"
-	if len(acc.Regions) > 0 {
-		region = acc.Regions[rand.Intn(len(acc.Regions))]
+func (m *Manager) provisionNodeWithOptions(ctx context.Context, cfg model.PoolConfig, acc model.CloudAccount, priorityOverride int, regionOverride string, onPersisted func()) (*model.Node, error) {
+	region := strings.TrimSpace(regionOverride)
+	if region == "" {
+		region = defaultRegionForAccount(acc)
 	}
 
 	nodeID := "nd-" + uuid.NewString()[:8]
@@ -534,38 +844,16 @@ func (m *Manager) provisionNodeWithPriority(ctx context.Context, cfg model.PoolC
 	m.startBillingForNode(ctx, node, acc.Name, cfg)
 	m.Emit("info", "cloud", nodeID, fmt.Sprintf("云主机已创建 [%s | %s:%d | 地域: %s | 白名单: %s/32]，等待 cloud-init 启动 sing-box...", node.InstanceID, node.PublicIP, node.ListenPort, node.Region, m.LocalPublicIP()))
 
-	// Register sing-box Outbound into gateway memory pool & verify connectivity
-	if err := m.pool.AddOrReplace(node); err != nil {
-		node.Status = model.StatusFailed
-		node.LastError = fmt.Sprintf("初始化 sing-box Outbound 失败: %v", err)
-		_ = m.store.UpsertNode(node)
-		m.Emit("error", "gateway", nodeID, node.LastError)
-		return nil, err
-	}
-
-	// Probe node readiness (for real cloud VMs wait for cloud-init; for local-sim immediate)
-	ready := false
+	// Probe node readiness BEFORE registering into OutboundPool so unready StatusChecking
+	// nodes never receive live TCP/UDP traffic while cloud-init is still starting sing-box.
 	maxProbeAttempts := 65
 	probeInterval := 3 * time.Second
 	if acc.Provider == model.ProviderLocalSim {
 		maxProbeAttempts = 3
 		probeInterval = 300 * time.Millisecond
 	}
-	var latMs int64
-	for attempt := 0; attempt < maxProbeAttempts; attempt++ {
-		if slot := m.pool.Get(node.ID); slot != nil {
-			rtt, pErr := slot.ProbeTCPPort(context.Background())
-			if pErr == nil {
-				latMs = rtt
-				ready = true
-				break
-			}
-		}
-		time.Sleep(probeInterval)
-	}
-
+	latMs, ready := probeNodeReadiness(ctx, node, maxProbeAttempts, probeInterval)
 	if !ready {
-		m.pool.DrainAndRemove(node.ID, 2*time.Second)
 		node.Status = model.StatusFailed
 		node.LastError = "节点健康检查超时，sing-box 端口不可达"
 		_ = m.store.UpsertNode(node)
@@ -581,6 +869,13 @@ func (m *Manager) provisionNodeWithPriority(ctx context.Context, cfg model.PoolC
 		nextAt := time.Now().Add(rotationIntervalDuration(cfg))
 		node.NextRotateAt = &nextAt
 	}
+	if err := m.pool.AddOrReplace(node); err != nil {
+		node.Status = model.StatusFailed
+		node.LastError = fmt.Sprintf("初始化 sing-box Outbound 失败: %v", err)
+		_ = m.store.UpsertNode(node)
+		m.Emit("error", "gateway", nodeID, node.LastError)
+		return nil, err
+	}
 	_ = m.store.UpsertNode(node)
 	_ = m.store.RecordIPStart(node, "新建节点")
 	if slot := m.pool.Get(node.ID); slot != nil {
@@ -591,19 +886,39 @@ func (m *Manager) provisionNodeWithPriority(ctx context.Context, cfg model.PoolC
 }
 
 func (m *Manager) SwapNodeIP(ctx context.Context, nodeID string, isBanTriggered bool) (*model.Node, error) {
+	m.rotateMu.Lock()
+	if m.rotatingNodes[nodeID] {
+		m.rotateMu.Unlock()
+		return nil, fmt.Errorf("node %s is already rotating or swapping IP", nodeID)
+	}
+	m.rotatingNodes[nodeID] = true
+	m.rotateMu.Unlock()
+	defer func() {
+		m.rotateMu.Lock()
+		delete(m.rotatingNodes, nodeID)
+		m.rotateMu.Unlock()
+	}()
+
 	nodes, err := m.store.ListNodes(false)
 	if err != nil {
 		return nil, err
 	}
 	var target *model.Node
+	activeCount := 0
 	for i := range nodes {
+		if nodes[i].Status == model.StatusActive {
+			activeCount++
+		}
 		if nodes[i].ID == nodeID {
 			target = &nodes[i]
-			break
 		}
 	}
 	if target == nil {
 		return nil, fmt.Errorf("node %s not found", nodeID)
+	}
+	switch target.Status {
+	case model.StatusDraining, model.StatusTerminating, model.StatusDestroyed:
+		return nil, fmt.Errorf("node %s is in status %s and cannot swap IP", nodeID, target.Status)
 	}
 
 	cfg, _ := m.store.GetPoolConfig()
@@ -621,56 +936,126 @@ func (m *Manager) SwapNodeIP(ctx context.Context, nodeID string, isBanTriggered 
 		m.Emit("warn", "health", nodeID, fmt.Sprintf("节点 %s (%s) 被标记封禁/风控，触发极速换血...", target.Name, target.PublicIP))
 	}
 
-	// Fast path: EIP hot swap without recreating VM
-	if cfg.SwapEIPFirst {
-		oldIP := target.PublicIP
-		var prevConns, prevTx, prevRx int64
-		if slot := m.pool.Get(nodeID); slot != nil {
-			prevConns = slot.TotalConns.Load()
-			prevTx = slot.BytesTx.Load()
-			prevRx = slot.BytesRx.Load()
-		}
-		newIP, newEIPID, newPort, swapErr := prov.SwapEIP(ctx, acc, *target)
-		if swapErr == nil {
-			oldStatus := "swapped"
-			oldNote := "EIP 热替换"
-			newNote := "EIP 热替换新 IP"
-			if isBanTriggered {
-				oldStatus = "banned"
-				oldNote = "蓝队封禁换血"
-				newNote = "封禁换血新 IP"
-			}
-			_ = m.store.FinishIPRecord(*target, oldIP, oldStatus, oldNote, prevConns, prevTx, prevRx)
+	termReason := "手动换血先建后毁替换"
+	if isBanTriggered {
+		termReason = "蓝队封禁先建后毁替换"
+	}
 
-			target.PublicIP = newIP
-			target.EIPAllocationID = newEIPID
-			if target.Provider != model.ProviderLocalSim {
-				target.DialHost = newIP
-			}
-			if newPort > 0 {
-				target.ListenPort = newPort
-			}
+	// Single-node zero-outage guard: when <= 1 active node exists, never do in-place EIP swap
+	// or break-before-make destroy; always use Make-Before-Break (Surge+1) so traffic never drops.
+	if activeCount <= 1 || !cfg.SwapEIPFirst {
+		if activeCount <= 1 && cfg.SwapEIPFirst {
+			m.Emit("info", "reconciler", nodeID, fmt.Sprintf("当前仅 %d 个活跃节点，为避免断网空窗，节点 %s (%s) 自动启用「先建后毁」(Surge+1) 零中断换 IP...", activeCount, target.Name, target.PublicIP))
+		}
+		newNode, repErr := m.replaceNodeMakeBeforeBreak(ctx, cfg, *target, isBanTriggered, termReason)
+		if repErr != nil {
+			m.Emit("error", "reconciler", nodeID, fmt.Sprintf("节点 %s 先建后毁替代机拉起失败 (%v)，已保留旧节点继续服务", target.Name, repErr))
+			return nil, repErr
+		}
+		m.Emit("success", "reconciler", newNode.ID, fmt.Sprintf("节点先建后毁换 IP 完成: 新节点 %s (%s) 已接管槽位，旧节点 %s 已排空销毁", newNode.Name, newNode.PublicIP, target.Name))
+		return newNode, nil
+	}
+
+	// Fast path (activeCount >= 2 && SwapEIPFirst): Drain in-flight conns -> SwapEIP -> Probe -> Re-attach
+	oldIP := target.PublicIP
+	prevConns, prevTx, prevRx := target.TotalConns, target.BytesTx, target.BytesRx
+	if slot := m.pool.Get(nodeID); slot != nil {
+		prevConns = slot.TotalConns.Load()
+		prevTx = slot.BytesTx.Load()
+		prevRx = slot.BytesRx.Load()
+	}
+
+	m.reconcileMu.Lock()
+	m.swappingCount++
+	m.reconcileMu.Unlock()
+	swapCountReleased := false
+	releaseSwapCount := func() {
+		if swapCountReleased {
+			return
+		}
+		swapCountReleased = true
+		m.reconcileMu.Lock()
+		if m.swappingCount > 0 {
+			m.swappingCount--
+		}
+		m.reconcileMu.Unlock()
+	}
+	defer releaseSwapCount()
+
+	drainTimeout := rotationDrainDuration(cfg)
+	target.Status = model.StatusDraining
+	_ = m.store.UpsertNode(*target)
+	m.pool.DrainAndRemove(nodeID, drainTimeout)
+
+	newIP, newEIPID, newPort, swapErr := prov.SwapEIP(ctx, acc, *target)
+	if swapErr == nil {
+		oldStatus := "swapped"
+		oldNote := "EIP 热替换"
+		newNote := "EIP 热替换新 IP"
+		if isBanTriggered {
+			oldStatus = "banned"
+			oldNote = "蓝队封禁换血"
+			newNote = "封禁换血新 IP"
+		}
+		_ = m.store.FinishIPRecord(*target, oldIP, oldStatus, oldNote, prevConns, prevTx, prevRx)
+
+		target.PublicIP = newIP
+		target.EIPAllocationID = newEIPID
+		if target.Provider != model.ProviderLocalSim {
+			target.DialHost = newIP
+		}
+		if newPort > 0 {
+			target.ListenPort = newPort
+		}
+		// Persist new IP/EIP while still StatusDraining so Reaper and fallback DestroyInstance see the updated EIP
+		_ = m.store.UpsertNode(*target)
+		_ = m.store.UpdateBillingRecordIP(target.ID, newIP)
+
+		// Probe new EIP reachability BEFORE re-attaching into OutboundPool
+		probeWait := 1 * time.Second
+		if target.Provider == model.ProviderLocalSim {
+			probeWait = 150 * time.Millisecond
+		}
+		if rtt, ready := probeNodeReadiness(ctx, *target, 5, probeWait); ready {
 			target.Status = model.StatusActive
+			target.LatencyMs = rtt
+			target.LastHealthAt = time.Now()
 			target.LastError = ""
 			if err := m.pool.AddOrReplace(*target); err != nil {
-				return nil, err
+				swapErr = fmt.Errorf("re-attach outbound after EIP swap: %w", err)
+			} else {
+				if slot := m.pool.Get(target.ID); slot != nil {
+					slot.SetLatencyMs(rtt)
+				}
+				_ = m.store.UpsertNode(*target)
+				_ = m.store.RecordIPStart(*target, newNote)
+				m.Emit("success", "cloud", nodeID, fmt.Sprintf("节点 %s EIP 热替换完成: %s -> %s (延迟 %dms，优雅排空 0 中断)", target.Name, oldIP, newIP, rtt))
+				return target, nil
 			}
-			_ = m.store.UpsertNode(*target)
-			_ = m.store.RecordIPStart(*target, newNote)
-			_ = m.store.UpdateBillingRecordIP(target.ID, newIP)
-			m.Emit("success", "cloud", nodeID, fmt.Sprintf("节点 %s EIP 热替换完成: %s -> %s (0 中断热插拔)", target.Name, oldIP, newIP))
-			return target, nil
+		} else {
+			swapErr = fmt.Errorf("new EIP %s:%d readiness probe timed out", target.DialHost, target.ListenPort)
 		}
-		m.Emit("warn", "cloud", nodeID, fmt.Sprintf("EIP 热替换不可用 (%v)，回退为整机销毁重建", swapErr))
 	}
 
-	// Fallback: terminate and let Reconciler spin up a brand new VM
-	termReason := "换血销毁重建"
-	if isBanTriggered {
-		termReason = "蓝队封禁销毁重建"
+	m.Emit("warn", "cloud", nodeID, fmt.Sprintf("EIP 热替换失败 (%v)，自动回退为「先建后毁」整机替换", swapErr))
+	releaseSwapCount()
+
+	newNode, repErr := m.replaceNodeMakeBeforeBreak(ctx, cfg, *target, isBanTriggered, termReason)
+	if repErr != nil {
+		// If SwapEIP failed before changing IP and node was not banned, try to restore old node to active pool
+		if !isBanTriggered && target.PublicIP == oldIP {
+			if rtt, ok := probeNodeReadiness(context.Background(), *target, 2, 300*time.Millisecond); ok {
+				target.Status = model.StatusActive
+				target.LatencyMs = rtt
+				target.LastError = fmt.Sprintf("换 IP 回退恢复: %v", repErr)
+				if m.pool.AddOrReplace(*target) == nil {
+					_ = m.store.UpsertNode(*target)
+				}
+			}
+		}
+		return nil, repErr
 	}
-	go m.TerminateNode(context.Background(), nodeID, termReason)
-	return target, nil
+	return newNode, nil
 }
 
 func (m *Manager) TerminateNode(ctx context.Context, nodeID, reason string) error {
@@ -744,6 +1129,11 @@ func (m *Manager) TerminateNodeWithDrain(ctx context.Context, nodeID, reason str
 
 // EmergencyDestroyAll immediately zeros DesiredReplicas and destroys every active/booting node.
 func (m *Manager) EmergencyDestroyAll(ctx context.Context) (int, error) {
+	m.reconcileMu.Lock()
+	m.pendingSlots = nil
+	m.replacedBadNodes = make(map[string]bool)
+	m.reconcileMu.Unlock()
+
 	cfg, err := m.store.GetPoolConfig()
 	if err == nil {
 		cfg.DesiredReplicas = 0
@@ -970,13 +1360,83 @@ func (m *Manager) Snapshot() model.DashboardSnapshot {
 	}
 }
 
-func pickWeightedAccount(accs []model.CloudAccount, existingNodes []model.Node) *model.CloudAccount {
+func defaultRegionForAccount(acc model.CloudAccount) string {
+	for _, r := range acc.Regions {
+		if trimmed := strings.TrimSpace(r); trimmed != "" {
+			return trimmed
+		}
+	}
+	switch acc.Provider {
+	case model.ProviderTencent:
+		return "ap-shanghai"
+	case model.ProviderAWS:
+		return "ap-northeast-1"
+	default:
+		return "cn-hangzhou"
+	}
+}
+
+func accountSupportsRegion(acc model.CloudAccount, region string) bool {
+	target := strings.TrimSpace(region)
+	if target == "" {
+		return false
+	}
+	for _, r := range acc.Regions {
+		if strings.EqualFold(strings.TrimSpace(r), target) {
+			return true
+		}
+	}
+	return false
+}
+
+func accountExistsIn(accs []model.CloudAccount, accountID string) bool {
+	for _, a := range accs {
+		if a.ID == accountID {
+			return true
+		}
+	}
+	return false
+}
+
+func activeAccountCounts(existingNodes []model.Node) map[string]int {
 	counts := make(map[string]int)
 	for _, n := range existingNodes {
 		if n.Status != model.StatusDestroyed && n.Status != model.StatusFailed {
 			counts[n.AccountID]++
 		}
 	}
+	return counts
+}
+
+func pickAccountByID(accs []model.CloudAccount, existingNodes []model.Node, accountID string) *model.CloudAccount {
+	counts := activeAccountCounts(existingNodes)
+	for i := range accs {
+		if accs[i].ID != accountID {
+			continue
+		}
+		if accs[i].MaxInstances > 0 && counts[accs[i].ID] >= accs[i].MaxInstances {
+			return nil
+		}
+		return &accs[i]
+	}
+	return nil
+}
+
+func pickAccountForRegion(accs []model.CloudAccount, existingNodes []model.Node, region string) (*model.CloudAccount, bool) {
+	var matching []model.CloudAccount
+	for _, a := range accs {
+		if accountSupportsRegion(a, region) {
+			matching = append(matching, a)
+		}
+	}
+	if len(matching) == 0 {
+		return nil, false
+	}
+	return pickWeightedAccount(matching, existingNodes), true
+}
+
+func pickWeightedAccount(accs []model.CloudAccount, existingNodes []model.Node) *model.CloudAccount {
+	counts := activeAccountCounts(existingNodes)
 	var eligible []model.CloudAccount
 	totalWeight := 0
 	for _, a := range accs {

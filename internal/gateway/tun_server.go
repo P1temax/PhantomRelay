@@ -487,20 +487,12 @@ func (m *TUNManager) NewPacketConnection(ctx context.Context, conn N.PacketConn,
 
 	targetAddr := metadata.Destination.String()
 	clientAddr := metadata.Source.String()
-	slot, err := m.gw.selectAndAcquire(RouteDirective{Mode: routeMode}, targetAddr)
+	timeout := time.Duration(maxInt(m.gw.getConfig().DialTimeoutSec, 3)) * time.Second
+	slot, remotePConn, err := m.gw.listenUDPWithFailover(ctx, RouteDirective{Mode: routeMode}, targetAddr, timeout)
 	if err != nil || slot == nil {
-		return fmt.Errorf("no active proxy nodes for TUN UDP")
+		return fmt.Errorf("no active proxy nodes for TUN UDP: %w", err)
 	}
 	defer slot.Limiter.ReleaseConn()
-
-	timeout := time.Duration(maxInt(m.gw.getConfig().DialTimeoutSec, 3)) * time.Second
-	dialCtx, cancel := context.WithTimeout(ctx, timeout)
-	remotePConn, err := slot.ListenUDP(dialCtx, targetAddr)
-	cancel()
-	if err != nil {
-		slot.ErrorsCount.Add(1)
-		return err
-	}
 	defer remotePConn.Close()
 
 	recID := uuid.NewString()[:8]

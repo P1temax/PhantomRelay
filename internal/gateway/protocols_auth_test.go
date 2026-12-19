@@ -420,3 +420,170 @@ func TestGatewayConcurrentLoadDuringHotSwap(t *testing.T) {
 		t.Fatalf("expected high success rate during hot swap, got only %d/36", okCount)
 	}
 }
+
+func TestOutboundPoolReadinessGating(t *testing.T) {
+	cfg := model.PoolConfig{
+		Protocol:             model.ProtocolSS2022,
+		MultiplexEnabled:     true,
+		MaxActiveConnPerNode: 50,
+		MaxDialPerSecPerNode: 50,
+		MaxUDPPPSPerNode:     200,
+		DialTimeoutSec:       2,
+	}
+	obPool := gateway.NewOutboundPool(cfg)
+	defer obPool.CloseAll()
+
+	unready := model.Node{
+		ID:         "nd-checking",
+		Name:       "checking-node",
+		Provider:   model.ProviderLocalSim,
+		Region:     "cn-hangzhou",
+		PublicIP:   "198.51.100.10",
+		DialHost:   "127.0.0.1",
+		ListenPort: 59999,
+		Protocol:   model.ProtocolSS2022,
+		Credential: crypto.GenerateSS2022PSK(),
+		Status:     model.StatusChecking,
+	}
+	if err := obPool.AddOrReplace(unready); err != nil {
+		t.Fatalf("add checking slot: %v", err)
+	}
+	if got := len(obPool.ActiveSlots()); got != 0 {
+		t.Fatalf("expected StatusChecking slot to be hidden from ActiveSlots, got %d", got)
+	}
+
+	obPool.MarkReady(unready.ID)
+	if got := len(obPool.ActiveSlots()); got != 1 {
+		t.Fatalf("expected MarkReady slot to become visible in ActiveSlots, got %d", got)
+	}
+}
+
+func TestGatewayTCPFailoverAcrossLazyHandshakeDeadNode(t *testing.T) {
+	sim := cloud.NewLocalSimProvider()
+	defer sim.CloseAll()
+
+	cfg := model.PoolConfig{
+		Protocol:             model.ProtocolSS2022,
+		MultiplexEnabled:     true, // Exercises sing-mux lazy NeedHandshake() path
+		MultiplexMaxConns:    2,
+		MultiplexMinStreams:  1,
+		DefaultRoutingMode:   model.RoutePriority,
+		MaxActiveConnPerNode: 100,
+		MaxDialPerSecPerNode: 100,
+		MaxUDPPPSPerNode:     500,
+		DialTimeoutSec:       2,
+		UDPTimeoutSec:        10,
+	}
+	obPool := gateway.NewOutboundPool(cfg)
+	defer obPool.CloseAll()
+
+	// Find an unused closed TCP port to simulate a freshly died/unreachable proxy node
+	tmpLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("reserve closed port: %v", err)
+	}
+	closedPort := tmpLn.Addr().(*net.TCPAddr).Port
+	_ = tmpLn.Close()
+
+	// Priority 0 (selected FIRST): unreachable node with StatusActive
+	deadNode := model.Node{
+		ID:         "nd-dead-prio0",
+		Name:       "dead-prio0",
+		Provider:   model.ProviderLocalSim,
+		Region:     "cn-hangzhou",
+		PublicIP:   "198.51.100.99",
+		DialHost:   "127.0.0.1",
+		ListenPort: closedPort,
+		Protocol:   cfg.Protocol,
+		Credential: crypto.GenerateSS2022PSK(),
+		Status:     model.StatusActive,
+		Priority:   0,
+	}
+	if err := obPool.AddOrReplace(deadNode); err != nil {
+		t.Fatalf("add dead slot: %v", err)
+	}
+
+	// Priority 1 (fallback): healthy local-sim node
+	acc := model.CloudAccount{ID: "acc-sim", Provider: model.ProviderLocalSim, Regions: []string{"cn-shanghai"}, Enabled: true}
+	cred := crypto.GenerateSS2022PSK()
+	res, err := sim.CreateInstance(context.Background(), cloud.ProvisionRequest{
+		Account:       acc,
+		NodeName:      "sim-healthy-prio1",
+		Region:        "cn-shanghai",
+		Protocol:      cfg.Protocol,
+		ListenPort:    crypto.RandomHighPort(),
+		Credential:    cred,
+		Multiplex:     cfg.MultiplexEnabled,
+		AutoReleaseAt: time.Now().Add(time.Hour),
+	})
+	if err != nil {
+		t.Fatalf("create healthy sim node: %v", err)
+	}
+	healthyNode := model.Node{
+		ID:         "nd-healthy-prio1",
+		Name:       "healthy-prio1",
+		AccountID:  acc.ID,
+		Provider:   model.ProviderLocalSim,
+		Region:     res.Region,
+		InstanceID: res.InstanceID,
+		PublicIP:   res.PublicIP,
+		DialHost:   res.DialHost,
+		ListenPort: res.ListenPort,
+		Protocol:   cfg.Protocol,
+		Credential: cred,
+		Status:     model.StatusActive,
+		Priority:   1,
+	}
+	if err := obPool.AddOrReplace(healthyNode); err != nil {
+		t.Fatalf("add healthy slot: %v", err)
+	}
+
+	gw := gateway.NewMixedGateway(obPool, cfg)
+	if err := gw.Start("127.0.0.1:0"); err != nil {
+		t.Fatalf("start gateway: %v", err)
+	}
+	defer gw.Close()
+
+	httpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("FAILOVER-OK"))
+	}))
+	defer httpSrv.Close()
+
+	httpsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("FAILOVER-TLS-OK"))
+	}))
+	defer httpsSrv.Close()
+
+	proxyURL, _ := url.Parse("http://priority@" + gw.ListenAddr())
+	cl := &http.Client{
+		Timeout: 5 * time.Second,
+		Transport: &http.Transport{
+			Proxy:             http.ProxyURL(proxyURL),
+			TLSClientConfig:   &tls.Config{InsecureSkipVerify: true},
+			DisableKeepAlives: true,
+		},
+	}
+
+	// Both plain HTTP and HTTPS CONNECT must transparently failover from dead priority-0 node to healthy priority-1 node
+	for i := 0; i < 3; i++ {
+		resp, err := cl.Get(httpSrv.URL)
+		if err != nil {
+			t.Fatalf("HTTP failover request %d failed: %v", i, err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if string(body) != "FAILOVER-OK" {
+			t.Fatalf("unexpected HTTP body: %q", string(body))
+		}
+
+		tresp, err := cl.Get(httpsSrv.URL)
+		if err != nil {
+			t.Fatalf("HTTPS CONNECT failover request %d failed: %v", i, err)
+		}
+		tbody, _ := io.ReadAll(tresp.Body)
+		_ = tresp.Body.Close()
+		if string(tbody) != "FAILOVER-TLS-OK" {
+			t.Fatalf("unexpected HTTPS body: %q", string(tbody))
+		}
+	}
+}

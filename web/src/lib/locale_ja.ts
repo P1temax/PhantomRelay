@@ -115,7 +115,25 @@ export const jaTranslations: Translations = {
     defaultRoute: '既定ルート:',
     emptyTitle: '稼働中のプロキシノードがありません',
     emptyDesc:
-      '左側の「目標ノード数 (N)」を増やすと、Reconciler が自動的にクラウドノードを起動し sing-box Outbound をロードします。',
+      '「ノード追加」からクラウドアカウントと対象リージョンを選択してノードを作成し、sing-box Outbound をホットロードできます。',
+    addNodeBtn: 'ノード追加',
+    addNodeTitle: 'プロキシノードを追加（リージョン指定）',
+    addNodeDesc:
+      'クラウドアカウントと対象リージョンを選択します。各スロットのリージョンは保持され、定時交代・IP 切替再作成・障害復旧時も元のリージョンを維持します。',
+    addNodeAccountLabel: 'クラウドアカウント',
+    addNodeAccountAuto: '選択リージョンに合わせて重み自動選択',
+    addNodeRegionLabel: '対象リージョン（Region）',
+    addNodeRegionPlaceholder: '設定済みリージョンを選択するかコードを入力（例: ap-guangzhou）',
+    addNodeCountLabel: '追加台数',
+    addNodePinHint: 'リージョン固定: 既存ノードの代替は同じリージョンを維持し、新規追加ノードは選択リージョンを維持します。',
+    addNodeNoAccounts: '有効なクラウドアカウントがありません。先に「マルチクラウド認証」で有効化してください。',
+    addNodeSubmit: (count: number, region: string) =>
+      region ? `${count} 台追加 · ${region}` : `${count} 台追加`,
+    deleteDialogTitle: (name: string) => `ノード ${name} を破棄`,
+    deleteDialogDesc: (region: string) =>
+      `このノードは ${region || '既定リージョン'} にあります。ノードを削除して規模を 1 減らすか、同じリージョンで再作成するかを選択してください。`,
+    deleteRemoveShrinkBtn: '削除して縮小 (-1)',
+    deleteRebuildSameRegionBtn: '同一リージョンで再作成',
   },
   tun: {
     title: 'TUN 透過プロキシ仮想 NIC (Clash 共存アーキテクチャ)',
@@ -408,6 +426,9 @@ export const jaTranslations: Translations = {
     previewFailed: (msg: string) => `テンプレート取得失敗: ${msg}`,
     poolScaled: (n: number) => `目標ノード数を ${n} 台に変更しました`,
     scaleFailed: (msg: string) => `スケール変更失敗: ${msg}`,
+    nodesAdded: (count: number, region: string, desired: number) =>
+      `${region} に ${count} 台追加しました（目標規模: ${desired} 台）`,
+    addNodesFailed: (msg: string) => `ノード追加失敗: ${msg}`,
     configSaved: 'ポリシーを保存して適用しました',
     configSaveFailed: (msg: string) => `ポリシー保存失敗: ${msg}`,
     priorityUpdated: 'ノード優先順位を更新しました',
@@ -416,7 +437,8 @@ export const jaTranslations: Translations = {
     ipSwapFailed: (msg: string) => `IP 切替失敗: ${msg}`,
     banRotated: 'ブロックをマークしてノード交代を開始しました',
     banRotateFailed: (msg: string) => `交代失敗: ${msg}`,
-    nodeDeleted: 'ノードのドレインと破棄を開始しました',
+    nodeDeleted: 'ノードをドレインしました（同一リージョンで代替を再作成中）',
+    nodeRemoved: 'ノードをドレインして削除しました（規模 -1）',
     nodeDeleteFailed: (msg: string) => `ノード破棄失敗: ${msg}`,
     emergencyDestroyed: (n: number) => `緊急破棄完了: ${n} 台のノードを終了しました`,
     emergencyFailed: (msg: string) => `緊急破棄失敗: ${msg}`,

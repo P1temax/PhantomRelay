@@ -115,7 +115,25 @@ export const koTranslations: Translations = {
     defaultRoute: '기본 라우팅:',
     emptyTitle: '실행 중인 프록시 노드가 없습니다',
     emptyDesc:
-      '왼쪽에서 "목표 노드 수 (N)"를 늘리면 Reconciler가 자동으로 클라우드 노드를 생성하고 sing-box Outbound를 로드합니다.',
+      '"노드 추가"에서 클라우드 계정과 대상 리전을 선택하면 해당 리전으로 노드를 생성하고 sing-box Outbound를 핫로드합니다.',
+    addNodeBtn: '노드 추가',
+    addNodeTitle: '프록시 노드 추가 (리전 선택)',
+    addNodeDesc:
+      '클라우드 계정과 대상 리전을 선택하세요. 각 슬롯의 리전은 고정되어 예약 로테이션, IP 교체 재생성, 장애 복구 시에도 원래 리전을 유지합니다.',
+    addNodeAccountLabel: '클라우드 계정',
+    addNodeAccountAuto: '선택한 리전 기준 가중치 자동 선택',
+    addNodeRegionLabel: '대상 리전 (Region)',
+    addNodeRegionPlaceholder: '설정된 리전을 선택하거나 코드 입력 (예: ap-guangzhou)',
+    addNodeCountLabel: '추가 수량',
+    addNodePinHint: '리전 슬롯 고정: 기존 노드의 대체 노드는 기존 리전을 유지하고, 새로 추가한 노드는 선택한 리전을 유지합니다.',
+    addNodeNoAccounts: '활성화된 클라우드 계정이 없습니다. 먼저 멀티클라우드 계정에서 활성화하세요.',
+    addNodeSubmit: (count: number, region: string) =>
+      region ? `${count}대 추가 · ${region}` : `${count}대 추가`,
+    deleteDialogTitle: (name: string) => `노드 ${name} 삭제`,
+    deleteDialogDesc: (region: string) =>
+      `이 노드는 ${region || '기본 리전'}에 있습니다. 노드를 제거해 풀 크기를 1 줄이거나, 같은 리전에서 새 노드로 재구축할 수 있습니다.`,
+    deleteRemoveShrinkBtn: '제거 및 축소 (-1)',
+    deleteRebuildSameRegionBtn: '동일 리전 재구축',
   },
   tun: {
     title: 'TUN 투명 프록시 가상 NIC (Clash 공존 아키텍처)',
@@ -408,6 +426,9 @@ export const koTranslations: Translations = {
     previewFailed: (msg: string) => `템플릿 불러오기 실패: ${msg}`,
     poolScaled: (n: number) => `목표 노드 수가 ${n}대로 조정되었습니다`,
     scaleFailed: (msg: string) => `규모 조정 실패: ${msg}`,
+    nodesAdded: (count: number, region: string, desired: number) =>
+      `${region} 리전에 ${count}대 추가 요청됨 (목표 규모: ${desired}대)`,
+    addNodesFailed: (msg: string) => `노드 추가 실패: ${msg}`,
     configSaved: '정책이 저장 및 적용되었습니다',
     configSaveFailed: (msg: string) => `정책 저장 실패: ${msg}`,
     priorityUpdated: '노드 우선순위가 업데이트되었습니다',
@@ -416,7 +437,8 @@ export const koTranslations: Translations = {
     ipSwapFailed: (msg: string) => `IP 교체 실패: ${msg}`,
     banRotated: '차단 표시 및 노드 교체가 시작되었습니다',
     banRotateFailed: (msg: string) => `노드 교체 실패: ${msg}`,
-    nodeDeleted: '노드 드레이닝 및 종료를 시작했습니다',
+    nodeDeleted: '노드 드레이닝 중 (동일 리전 대체 노드 재구축)',
+    nodeRemoved: '노드를 드레이닝 후 제거했습니다 (풀 크기 -1)',
     nodeDeleteFailed: (msg: string) => `노드 삭제 실패: ${msg}`,
     emergencyDestroyed: (n: number) => `긴급 삭제 완료: ${n}개 노드 종료됨`,
     emergencyFailed: (msg: string) => `긴급 삭제 실패: ${msg}`,

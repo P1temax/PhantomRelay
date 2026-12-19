@@ -118,6 +118,7 @@ func (s *Server) Handler() http.Handler {
 
 		// Nodes lifecycle & drag-and-drop reordering
 		r.Get("/nodes", s.handleListNodes)
+		r.Post("/nodes", s.handleCreateNodes)
 		r.Post("/nodes/reorder", s.handleReorderNodes)
 		r.Post("/nodes/{id}/swap-ip", s.handleSwapNodeIP)
 		r.Post("/nodes/{id}/ban-rotate", s.handleBanRotateNode)
@@ -321,7 +322,9 @@ func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleScalePool(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		DesiredReplicas int `json:"desired_replicas"`
+		DesiredReplicas int    `json:"desired_replicas"`
+		Region          string `json:"region"`
+		AccountID       string `json:"account_id"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
@@ -338,13 +341,21 @@ func (s *Server) handleScalePool(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
+	delta := body.DesiredReplicas - cfg.DesiredReplicas
+	if delta != 0 {
+		s.manager.QueueScaleIntents(body.AccountID, body.Region, delta)
+	}
 	cfg.DesiredReplicas = body.DesiredReplicas
 	if err := s.store.SavePoolConfig(cfg); err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
 	s.gw.UpdateConfig(cfg)
-	s.manager.Emit("info", "reconciler", "", "期望节点规模已调整为 "+strconvItoa(cfg.DesiredReplicas)+" 台，触发 Reconciler 调谐")
+	msg := "期望节点规模已调整为 " + strconvItoa(cfg.DesiredReplicas) + " 台，触发 Reconciler 调谐"
+	if delta > 0 && strings.TrimSpace(body.Region) != "" {
+		msg = fmt.Sprintf("期望节点规模已调整为 %d 台（新增 %d 台指定地域: %s），触发 Reconciler 调谐", cfg.DesiredReplicas, delta, strings.TrimSpace(body.Region))
+	}
+	s.manager.Emit("info", "reconciler", "", msg)
 	go s.manager.ReconcileOnce(context.Background())
 	go s.manager.SyncRotationSchedules()
 	writeJSON(w, http.StatusOK, cfg)
@@ -370,6 +381,32 @@ func (s *Server) handleRunReaper(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleListNodes(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.manager.Snapshot().Nodes)
+}
+
+func (s *Server) handleCreateNodes(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		AccountID string `json:"account_id"`
+		Region    string `json:"region"`
+		Count     int    `json:"count"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	if body.Count <= 0 {
+		body.Count = 1
+	}
+	added, region, desired, err := s.manager.AddNodes(r.Context(), body.AccountID, body.Region, body.Count)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":               true,
+		"added":            added,
+		"region":           region,
+		"desired_replicas": desired,
+	})
 }
 
 func (s *Server) handleReorderNodes(w http.ResponseWriter, r *http.Request) {
@@ -409,11 +446,19 @@ func (s *Server) handleBanRotateNode(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleDeleteNode(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
-	if err := s.manager.TerminateNode(r.Context(), id, "用户手动销毁节点"); err != nil {
+	shrinkParam := strings.TrimSpace(r.URL.Query().Get("shrink"))
+	shrink := shrinkParam == "1" || strings.EqualFold(shrinkParam, "true")
+	var err error
+	if shrink {
+		err = s.manager.RemoveNodeAndShrink(r.Context(), id)
+	} else {
+		err = s.manager.DeleteNodeAndPreserveRegion(r.Context(), id)
+	}
+	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "shrunk": shrink})
 }
 
 func (s *Server) handleListAccounts(w http.ResponseWriter, r *http.Request) {

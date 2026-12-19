@@ -119,6 +119,27 @@ func TestAPIServerAccountsSecretMaskingConfigRebindAndWebSocket(t *testing.T) {
 		t.Fatalf("unexpected check result: status=%d body=%+v", chkResp.StatusCode, chk)
 	}
 
+	// 2b. POST /api/v1/nodes with explicit user-selected region (valid and invalid)
+	badRegResp, err := http.Post(ts.URL+"/api/v1/nodes", "application/json", strings.NewReader(`{"region":"ap-nonexistent","count":1}`))
+	if err != nil {
+		t.Fatalf("POST /nodes invalid region: %v", err)
+	}
+	_ = badRegResp.Body.Close()
+	if badRegResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for unconfigured region, got %d", badRegResp.StatusCode)
+	}
+
+	addNodeResp, err := http.Post(ts.URL+"/api/v1/nodes", "application/json", strings.NewReader(`{"region":"cn-hangzhou","count":1}`))
+	if err != nil {
+		t.Fatalf("POST /nodes valid region: %v", err)
+	}
+	var addBody map[string]any
+	_ = json.NewDecoder(addNodeResp.Body).Decode(&addBody)
+	_ = addNodeResp.Body.Close()
+	if addNodeResp.StatusCode != http.StatusOK || addBody["region"] != "cn-hangzhou" {
+		t.Fatalf("unexpected POST /nodes response: status=%d body=%+v", addNodeResp.StatusCode, addBody)
+	}
+
 	// 3. Config update validation: invalid port rejected with 400
 	badCfg, _ := st.GetPoolConfig()
 	badCfg.GatewayListenAddr = "127.0.0.1:99999"

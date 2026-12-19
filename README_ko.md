@@ -65,12 +65,13 @@ flowchart TD
 
 - **3가지 핫스왑 로테이션 모드 (사이드바 → **프로토콜 정책**에서 실시간 전환)**:
   - `auto` (**적응형 하이브리드, 권장**): `활성 노드 ≥ 2`일 때 **드레인 + EIP 핫스왑**(이중 VM 비용 없음, 2~5초 전환)을 사용하며, `활성 노드 = 1`이거나 EIP 교체 실패 시 자동으로 **Make-Before-Break (`Surge+1`)**로 승격하여 무중단을 보장합니다.
-  - `swap-eip` (**EIP 교체 우선**): 최저 비용 IP 로테이션 모드이며 EIP 오류 시 자동으로 Make-Before-Break로 폴백합니다.
+  - `swap-eip` (**EIP 교체 우선**): 최저 비용 IP 로테이션 모드이며, `활성 노드 = 1`이거나 EIP 교체·준비 확인 오류 시 자동으로 Make-Before-Break로 승격/폴백하여 단일 노드 중단을 방지합니다.
   - `recreate-vm` (**항상 VM 재생성**): 매 주기마다 새 호스트를 생성하고 기존 호스트를 삭제합니다.
 - **연결 연속성 보호 장치**:
-  1. **완전한 TCP + UDP 그레이스풀 드레인**: HTTP / HTTPS / SOCKS5 TCP, SOCKS5 UDP, TUN TCP/UDP 세션을 모두 `ActiveConns`로 추적하여 드레인 중 기존 단기 연결이 자연 종료될 때까지 대기합니다.
-  2. **Dial 단계 자동 페일오버 재시도**: 클라이언트에 데이터를 쓰기 전 `DialTCP`가 실패하면 다른 정상 노드로 자동 1회 재시도합니다.
-  3. **Priority 슬롯 상속 및 Reaper 보호**: 대체 VM이 기존 노드의 `Priority`를 상속하여 라우팅 변동을 최소화하고, `Reconciler`와 `Reaper`가 `Surge` / `Draining` 노드를 오삭제하지 않도록 보호합니다.
+  1. **완전한 TCP + UDP 그레이스풀 드레인 & 단일 노드 수동 교체 보호**: HTTP / HTTPS / SOCKS5 TCP, SOCKS5 UDP, TUN TCP/UDP 세션을 모두 `ActiveConns`로 추적하여 드레인 중 기존 단기 연결이 자연 종료될 때까지 대기합니다. 수동 **IP 교체 / 차단 로테이션**도 활성 노드가 1대뿐일 때는 자동으로 `Surge+1` Make-Before-Break를 사용하며, 다중 노드에서는 드레인 후 EIP를 교체합니다.
+  2. **준비 확인 후 라우팅 편입(Readiness Gate)**: 신규 VM과 EIP 교체 후 새 IP는 TCP 포트 준비 확인을 통과한 뒤에만 `OutboundPool`에 노출되므로 미준비 `StatusChecking` 노드로 트래픽이 유입되지 않습니다.
+  3. **TCP 지연 핸드셰이크 검증 및 UDP 페일오버**: `dialTCPWithFailover`가 반환 전에 `sing-box`/`smux` 지연 핸드셰이크를 즉시 플러시해 장애 노드를 정확히 감지하고 다른 노드로 자동 재시도하며, SOCKS5 UDP와 TUN UDP 역시 페일오버 재시도 및 만료 세션 자동 정리를 지원합니다.
+  4. **리전 고정 및 Priority 슬롯 상속 + Reconciler / Reaper 보호**: 신규 노드는 UI 또는 `POST /api/v1/nodes`에서 대상 리전과 클라우드 계정을 직접 지정할 수 있으며, 예약 로테이션·장애 자동 복구·수동 교체 시 대체 VM이 기존 노드의 `Region`과 `Priority`를 그대로 상속합니다. `Reconciler`는 임시 `Surge` 및 `Swapping` 노드를 인식해 오스케일링을 방지하며 `Reaper`는 `Draining` 노드를 오삭제로부터 보호합니다.
 
 ---
 

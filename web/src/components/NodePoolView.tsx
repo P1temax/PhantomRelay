@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useMemo, useState } from 'react'
 import {
   DndContext,
   closestCenter,
@@ -25,6 +25,7 @@ import {
   Flame,
   Globe,
   GripVertical,
+  MapPin,
   Minus,
   Plus,
   RefreshCw,
@@ -36,7 +37,16 @@ import {
   Zap,
 } from 'lucide-react'
 import { useI18n, usePhantomRelayStore } from '@/store/usePhantomRelayStore'
-import { Badge, Button, Card, Dialog, DialogContent } from '@/components/ui/primitives'
+import {
+  Badge,
+  Button,
+  Card,
+  Dialog,
+  DialogContent,
+  Input,
+  Label,
+  Select,
+} from '@/components/ui/primitives'
 import type { ProxyNode } from '@/types/api'
 import { cn, formatBytes, formatTTLRemaining } from '@/lib/utils'
 
@@ -59,13 +69,15 @@ function SortableNodeRow({
   index,
   selected,
   onSelect,
+  onRequestDelete,
 }: {
   node: ProxyNode
   index: number
   selected: boolean
   onSelect: () => void
+  onRequestDelete: (node: ProxyNode) => void
 }) {
-  const { swapNodeIP, banRotateNode, deleteNode, pushToast } = usePhantomRelayStore()
+  const { swapNodeIP, banRotateNode, pushToast } = usePhantomRelayStore()
   const { t } = useI18n()
   const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({
     id: node.id,
@@ -207,7 +219,7 @@ function SortableNodeRow({
             variant="ghost"
             size="icon"
             className="text-muted-foreground hover:text-destructive"
-            onClick={() => deleteNode(node.id)}
+            onClick={() => onRequestDelete(node)}
             title={t.nodes.deleteTitle}
           >
             <Trash2 className="h-3.5 w-3.5" />
@@ -262,25 +274,120 @@ function SortableNodeRow({
 export function NodePoolView() {
   const {
     snapshot,
+    accounts,
     selectedNodeId,
     setSelectedNodeId,
     reorderNodes,
-    scalePool,
+    addNodes,
+    deleteNode,
     runReaper,
     emergencyDestroyAll,
   } = usePhantomRelayStore()
   const { t } = useI18n()
 
   const cfg = snapshot?.pool_config
-  const desired = cfg?.desired_replicas ?? 3
-  const [targetN, setTargetN] = useState(desired)
   const [confirmDestroyOpen, setConfirmDestroyOpen] = useState(false)
-
-  useEffect(() => {
-    setTargetN(desired)
-  }, [desired])
+  const [pendingDeleteNode, setPendingDeleteNode] = useState<ProxyNode | null>(null)
+  const [addDialogOpen, setAddDialogOpen] = useState(false)
+  const [selectedAccountId, setSelectedAccountId] = useState('')
+  const [selectedRegion, setSelectedRegion] = useState('')
+  const [addCount, setAddCount] = useState(1)
+  const [adding, setAdding] = useState(false)
 
   const nodes = useMemo(() => snapshot?.nodes ?? [], [snapshot?.nodes])
+
+  const enabledAccounts = useMemo(
+    () => accounts.filter((a) => a.enabled),
+    [accounts],
+  )
+
+  const accountNodeCounts = useMemo(() => {
+    const counts: Record<string, number> = {}
+    for (const n of nodes) {
+      if (n.status !== 'destroyed' && n.status !== 'failed') {
+        counts[n.account_id] = (counts[n.account_id] || 0) + 1
+      }
+    }
+    return counts
+  }, [nodes])
+
+  const regionNodeCounts = useMemo(() => {
+    const counts: Record<string, number> = {}
+    for (const n of nodes) {
+      if (n.status !== 'destroyed' && n.status !== 'failed' && n.region) {
+        counts[n.region] = (counts[n.region] || 0) + 1
+      }
+    }
+    return counts
+  }, [nodes])
+
+  const availableRegions = useMemo(() => {
+    const seen = new Set<string>()
+    const list: string[] = []
+    const src = selectedAccountId
+      ? enabledAccounts.filter((a) => a.id === selectedAccountId)
+      : enabledAccounts
+    for (const acc of src) {
+      for (const r of acc.regions || []) {
+        const trimmed = r.trim()
+        if (trimmed && !seen.has(trimmed)) {
+          seen.add(trimmed)
+          list.push(trimmed)
+        }
+      }
+    }
+    return list
+  }, [enabledAccounts, selectedAccountId])
+
+  const openAddNodeDialog = (initialCount = 1) => {
+    const defaultAccId = enabledAccounts.length === 1 ? enabledAccounts[0].id : ''
+    setSelectedAccountId(defaultAccId)
+    const src = defaultAccId
+      ? enabledAccounts.filter((a) => a.id === defaultAccId)
+      : enabledAccounts
+    let firstRegion = ''
+    for (const acc of src) {
+      if (acc.regions && acc.regions.length > 0 && acc.regions[0].trim()) {
+        firstRegion = acc.regions[0].trim()
+        break
+      }
+    }
+    setSelectedRegion(firstRegion)
+    setAddCount(Math.max(1, Math.min(20, initialCount)))
+    setAddDialogOpen(true)
+  }
+
+  const handleAccountChange = (accId: string) => {
+    setSelectedAccountId(accId)
+    const src = accId
+      ? enabledAccounts.filter((a) => a.id === accId)
+      : enabledAccounts
+    const valid = new Set<string>()
+    for (const acc of src) {
+      for (const r of acc.regions || []) {
+        if (r.trim()) valid.add(r.trim())
+      }
+    }
+    if (!valid.has(selectedRegion)) {
+      const first = Array.from(valid)[0] ?? ''
+      setSelectedRegion(first)
+    }
+  }
+
+  const handleSubmitAddNodes = async () => {
+    const trimmedRegion = selectedRegion.trim()
+    if (!trimmedRegion) return
+    setAdding(true)
+    const ok = await addNodes({
+      account_id: selectedAccountId || undefined,
+      region: trimmedRegion,
+      count: addCount,
+    })
+    setAdding(false)
+    if (ok) {
+      setAddDialogOpen(false)
+    }
+  }
 
   const sensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 5 } }),
@@ -358,38 +465,15 @@ export function NodePoolView() {
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            {/* Compact Scale Stepper */}
-            <div className="flex items-center gap-1 rounded-lg border border-border/80 bg-card/70 p-1">
-              <span className="px-2 text-[11px] text-muted-foreground">
-                {t.sidebar.desiredNodes}
-              </span>
-              <Button
-                variant="ghost"
-                size="icon"
-                className="h-6 w-6"
-                onClick={() => setTargetN((v) => Math.max(0, v - 1))}
-                aria-label={t.sidebar.decNodes}
-              >
-                <Minus className="h-3 w-3" />
-              </Button>
-              <span className="w-6 text-center font-mono text-xs font-semibold tabular-nums">
-                {targetN}
-              </span>
-              <Button
-                variant="ghost"
-                size="icon"
-                className="h-6 w-6"
-                onClick={() => setTargetN((v) => Math.min(20, v + 1))}
-                aria-label={t.sidebar.incNodes}
-              >
-                <Plus className="h-3 w-3" />
-              </Button>
-              {targetN !== desired && (
-                <Button size="sm" className="ml-1 h-6 px-2.5 text-[11px]" onClick={() => scalePool(targetN)}>
-                  {t.sidebar.applyScale(targetN)}
-                </Button>
-              )}
-            </div>
+            {/* Add Node with Explicit Region Picker */}
+            <Button
+              size="sm"
+              className="h-8 gap-1.5"
+              onClick={() => openAddNodeDialog(1)}
+            >
+              <Plus className="h-3.5 w-3.5" />
+              <span>{t.nodes.addNodeBtn}</span>
+            </Button>
 
             {/* Direct FinOps Action Buttons */}
             <Button
@@ -443,6 +527,10 @@ export function NodePoolView() {
               <Server className="h-8 w-8 text-muted-foreground/40" />
               <p className="mt-3 text-sm font-medium text-foreground">{t.nodes.emptyTitle}</p>
               <p className="mt-1 max-w-md text-xs text-muted-foreground">{t.nodes.emptyDesc}</p>
+              <Button size="sm" className="mt-4 gap-1.5" onClick={() => openAddNodeDialog(1)}>
+                <Plus className="h-3.5 w-3.5" />
+                <span>{t.nodes.addNodeBtn}</span>
+              </Button>
             </Card>
           ) : (
             <DndContext
@@ -461,6 +549,7 @@ export function NodePoolView() {
                       onSelect={() =>
                         setSelectedNodeId(selectedNodeId === node.id ? null : node.id)
                       }
+                      onRequestDelete={(n) => setPendingDeleteNode(n)}
                     />
                   ))}
                 </div>
@@ -469,6 +558,192 @@ export function NodePoolView() {
           )}
         </div>
       </div>
+
+      {/* Add Node with Explicit Region Dialog */}
+      <Dialog open={addDialogOpen} onOpenChange={setAddDialogOpen}>
+        <DialogContent
+          title={t.nodes.addNodeTitle}
+          description={t.nodes.addNodeDesc}
+        >
+          {enabledAccounts.length === 0 ? (
+            <div className="mb-4 rounded-md border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-600 dark:text-amber-400">
+              {t.nodes.addNodeNoAccounts}
+            </div>
+          ) : (
+            <div className="space-y-4">
+              {/* Cloud Account Selector */}
+              <div className="space-y-1.5">
+                <Label htmlFor="add-node-account">{t.nodes.addNodeAccountLabel}</Label>
+                <Select
+                  id="add-node-account"
+                  value={selectedAccountId}
+                  onChange={(e) => handleAccountChange(e.target.value)}
+                >
+                  <option value="">{t.nodes.addNodeAccountAuto}</option>
+                  {enabledAccounts.map((acc) => {
+                    const provLabel =
+                      t.nodes.provider[acc.provider as keyof typeof t.nodes.provider] ||
+                      acc.provider
+                    const used = accountNodeCounts[acc.id] || 0
+                    const cap = acc.max_instances > 0 ? `${used}/${acc.max_instances}` : `${used}`
+                    return (
+                      <option key={acc.id} value={acc.id}>
+                        {acc.name} ({provLabel} · {cap})
+                      </option>
+                    )
+                  })}
+                </Select>
+              </div>
+
+              {/* Target Region Selector */}
+              <div className="space-y-1.5">
+                <Label htmlFor="add-node-region">{t.nodes.addNodeRegionLabel}</Label>
+                <Input
+                  id="add-node-region"
+                  value={selectedRegion}
+                  onChange={(e) => setSelectedRegion(e.target.value)}
+                  placeholder={t.nodes.addNodeRegionPlaceholder}
+                  className="font-mono"
+                />
+                {availableRegions.length > 0 && (
+                  <div className="flex flex-wrap gap-1.5 pt-1 max-h-32 overflow-y-auto">
+                    {availableRegions.map((reg) => {
+                      const active = selectedRegion.trim() === reg
+                      const existingInRegion = regionNodeCounts[reg] || 0
+                      return (
+                        <button
+                          key={reg}
+                          type="button"
+                          onClick={() => setSelectedRegion(reg)}
+                          className={cn(
+                            'inline-flex items-center gap-1 rounded-md border px-2 py-1 font-mono text-[11px] transition-colors cursor-pointer',
+                            active
+                              ? 'border-primary bg-primary/15 text-primary font-semibold'
+                              : 'border-border/80 bg-muted/40 text-muted-foreground hover:border-border hover:text-foreground',
+                          )}
+                        >
+                          <MapPin className="h-2.5 w-2.5 opacity-75" />
+                          <span>{reg}</span>
+                          {existingInRegion > 0 && (
+                            <span className="rounded bg-background/70 px-1 text-[10px] text-foreground/75">
+                              {existingInRegion}
+                            </span>
+                          )}
+                        </button>
+                      )
+                    })}
+                  </div>
+                )}
+              </div>
+
+              {/* Node Count */}
+              <div className="flex items-center justify-between gap-3">
+                <Label>{t.nodes.addNodeCountLabel}</Label>
+                <div className="flex items-center gap-1.5">
+                  {[1, 2, 4].map((preset) => (
+                    <Button
+                      key={preset}
+                      type="button"
+                      variant={addCount === preset ? 'secondary' : 'ghost'}
+                      size="sm"
+                      className="h-7 px-2 font-mono text-[11px]"
+                      onClick={() => setAddCount(preset)}
+                    >
+                      {preset}
+                    </Button>
+                  ))}
+                  <div className="ml-1 flex items-center gap-1 rounded-md border border-border/80 bg-background p-0.5">
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon"
+                      className="h-6 w-6"
+                      onClick={() => setAddCount((v) => Math.max(1, v - 1))}
+                    >
+                      <Minus className="h-3 w-3" />
+                    </Button>
+                    <span className="w-6 text-center font-mono text-xs font-semibold tabular-nums">
+                      {addCount}
+                    </span>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon"
+                      className="h-6 w-6"
+                      onClick={() => setAddCount((v) => Math.min(20, v + 1))}
+                    >
+                      <Plus className="h-3 w-3" />
+                    </Button>
+                  </div>
+                </div>
+              </div>
+
+              {/* Region Pinning Explanation */}
+              <div className="flex items-start gap-2 rounded-md border border-sky-500/25 bg-sky-500/8 px-3 py-2 text-[11px] text-muted-foreground">
+                <MapPin className="mt-0.5 h-3.5 w-3.5 shrink-0 text-sky-500" />
+                <span>{t.nodes.addNodePinHint}</span>
+              </div>
+            </div>
+          )}
+
+          <div className="mt-5 flex justify-end gap-2">
+            <Button variant="outline" onClick={() => setAddDialogOpen(false)} disabled={adding}>
+              {t.sidebar.cancel}
+            </Button>
+            {enabledAccounts.length > 0 && (
+              <Button
+                onClick={handleSubmitAddNodes}
+                disabled={adding || !selectedRegion.trim()}
+              >
+                {t.nodes.addNodeSubmit(addCount, selectedRegion.trim())}
+              </Button>
+            )}
+          </div>
+        </DialogContent>
+      </Dialog>
+
+      {/* Per-Node Delete Dialog: Remove & Shrink (-1) vs Rebuild in Same Region */}
+      <Dialog
+        open={pendingDeleteNode !== null}
+        onOpenChange={(open) => {
+          if (!open) setPendingDeleteNode(null)
+        }}
+      >
+        <DialogContent
+          title={t.nodes.deleteDialogTitle(pendingDeleteNode?.name ?? '')}
+          description={t.nodes.deleteDialogDesc(pendingDeleteNode?.region ?? '')}
+        >
+          <div className="flex flex-wrap justify-end gap-2 pt-2">
+            <Button variant="outline" onClick={() => setPendingDeleteNode(null)}>
+              {t.sidebar.cancel}
+            </Button>
+            <Button
+              variant="secondary"
+              onClick={async () => {
+                const target = pendingDeleteNode
+                setPendingDeleteNode(null)
+                if (target) {
+                  await deleteNode(target.id, false)
+                }
+              }}
+            >
+              {t.nodes.deleteRebuildSameRegionBtn}
+            </Button>
+            <Button
+              variant="destructive"
+              onClick={async () => {
+                const target = pendingDeleteNode
+                setPendingDeleteNode(null)
+                if (target) {
+                  await deleteNode(target.id, true)
+                }
+              }}
+            >
+              {t.nodes.deleteRemoveShrinkBtn}
+            </Button>
+          </div>
+        </DialogContent>
+      </Dialog>
 
       {/* Emergency Destroy Confirmation Dialog */}
       <Dialog open={confirmDestroyOpen} onOpenChange={setConfirmDestroyOpen}>
