@@ -101,19 +101,20 @@ flowchart TD
 | `socks5://region-sh:<token>@127.0.0.1:1080` | **地域/云厂商筛选** | 仅从指定地域或厂商的节点池中出网 |
 | `socks5://node-<节点名>:<token>@127.0.0.1:1080` | **指定单节点** | 将流量固定打到某一台云主机 |
 
-- **内存热插拔 `sing-box` 隧道**：支持 **Shadowsocks-2022**（`2022-blake3-aes-128-gcm`）、**VLESS + TLS**、**Trojan + TLS**、**Hysteria2**，内置 **`sing-mux` (`smux`)** 多路复用与 **UDP-over-TCP (UoT)** 封装，扩缩容与换 IP 全程不断流。
+- **内存热插拔 `sing-box` 隧道**：支持 **Shadowsocks-2022**（`2022-blake3-aes-128-gcm`）、**VLESS + TLS**、**Trojan + TLS**、**Hysteria2**，内置 **`sing-mux` (`smux`)** 多路复用与 **UDP-over-TCP (UoT)** 封装、**协议感知探活**（Hysteria2 走 QUIC 隧道探活 + TCP 协议周期性深度隧道校验）与**滑窗被动自动风控换血**（单节点 60s 失败率飙升自动热换 EIP），扩缩容与换 IP 全程不断流。
 - **Clash 兼容透明 TUN 模式**：基于 `sing-tun` + gVisor 用户态协议栈，仅向系统路由表注入指定目标网段，自动探测物理网卡绕过 Clash TUN，支持一键管理员弹窗提权（macOS `osascript` / Linux `pkexec` / Windows UAC）。
 
 ### 安全防护、审计与防扣费兜底
-- **本机公网 IP 监听与安全组 `/32` 锁定**：自动监测本机直连公网 IP，将云端安全组入站精确锁死至 `<本机IP>/32`，IP 变动时自动同步更新，维持对外 0 暴露面。
+- **控制台启动密码与全入口鉴权**：CLI 与 Tauri 桌面端共用同一套 Go 鉴权核心——默认每次启动自动生成 16 位无歧义随机密码（`XXXX-XXXX-XXXX-XXXX`）写入数据目录 `<dataDir>/ui_password.txt`（权限 `0600`，macOS 托盘支持一键「复制启动密码」）；支持在控制台随时改为固定密码（仅存加盐 `scrypt` 哈希并自动清除明文文件）、按 IP 连续 5 次输错锁定防爆破、全量 API / WebSocket / CSV 鉴权，并保留后台命令行改密与重置入口（`--set-ui-password` / `--reset-ui-password` / `PHANTOMRELAY_UI_PASSWORD`）防忘记密码。
+- **多出口双栈安全组声明式同步**：严格隔离 `tcp4` / `tcp6` 通道并发探测国内直连 IPv4、分流海外 IPv4 与本机 IPv6（杜绝双栈环境下 IPv6 优先干扰 IPv4 探测）；阿里云（补齐自动 `phantomrelay-auto-sg`）、腾讯云、AWS 三家统一声明式对齐并自动清理过期旧规则，绝不误动自有业务规则，支持可选 IPv6 `/64` 前缀同步、自定义额外白名单 CIDR 及一键立即同步。
 - **本地 AES-256-GCM 凭证库**：所有云账号 AK/SK 均使用本机主密钥加密后存入 `~/.phantomrelay/phantomrelay.db`。
 - **实时流量审计 & 历史出口 IP 管理**：
   - **实时流量**：零落盘捕获连接元数据、TLS SNI、HTTP 请求与延迟，支持 WebSocket 最新帧合并与后台静默节流（窗口切回前台不闪屏、不快进刷动）。
   - **历史出口 IP**：SQLite 持久化记录所有使用过的出口 IP、云厂商、地域、实例 ID、状态及流量，支持按**关键词 / 云厂商 / 地域 / 状态 / 时间范围（1h / 今天 / 24h / 7天）**多维筛选，支持**多选复选框 / 全选当前筛选**一键去重批量复制。
 - **三道防僵尸机与闲置 EIP 扣费防线**：
-  1. 下单写入云端 `expire-at` 标签 / `AutoReleaseTime` 定时释放 + 机内超时自毁看门狗；
-  2. 后台 **Reaper** 定期巡检并回收孤儿/过期托管实例（带 3 分钟新机保护期与 `Draining` 节点防误杀）；销毁实例与换 IP 时自动反查名下 EIP 并**轮询等待异步解绑完成后彻底释放**，杜绝腾讯云/阿里云/AWS 闲置 EIP 残留扣费；
-  3. 进程重启自动接管恢复未就绪节点（内置 6 分钟启动/探活卡死看门狗自动清理补位）；节点池顶部工具栏常驻 **「实例巡检」** 与 **「紧急销毁」** 按钮，随时一键停损清场。
+  1. 下单写入云端 `expire-at` 标签（腾讯云/AWS 续期同步刷新）/ `AutoReleaseTime` 定时释放 + 机内**活跃感知看门狗**（有活跃连接自动顺延、空闲即停服）+ 建机等待公网 IP 失败自动事务回滚销毁；
+  2. 后台 **Reaper** 定期巡检并回收孤儿/过期托管实例及未绑定打标 EIP（带 3 分钟新机保护期与 `Draining` 节点防误杀）；手动点击 **「实例巡检」** 与 **「紧急销毁」** 还会无盲区清扫已禁用账号名下的残留云资源；
+  3. **预算超限硬熔断**（仅告警 / 阻止自动扩容 / 自动归零清场）+ **macOS 退出活跃云主机防忘关机确认弹窗** + 进程重启自动恢复与 6 分钟卡死看门狗。
 - **计费统计与多云官方账单同步（实时询价 + 官方对账）**：
   - **建机自动拉取云端实时单价**：创建节点时自动调用各云厂商询价接口——阿里云 ECS `DescribePrice`、腾讯云 CVM `InquiryPriceRunInstances`（同步获取实时算力与按流量单价）、AWS EC2 `DescribeSpotPriceHistory`——账单记录自动标记「云端实价」（接口不可用时自动平滑回退账号配置估算）。
   - **按需同步云厂商官方账单与余额**：一键同步**阿里云 BSS**（`QueryAccountBalance` / `QueryAccountBill`）、**腾讯云 Billing**（`DescribeAccountBalance` / `DescribeBillSummaryByProduct`）与 **AWS Cost Explorer**（`GetCostAndUsage`，仅手动触发，不自动轮询避免按次扣费）的实时可用余额与本月官方出账金额。

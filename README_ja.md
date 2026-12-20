@@ -101,19 +101,20 @@ flowchart TD
 | `socks5://region-tokyo:<token>@127.0.0.1:1080` | **リージョン / プロバイダー指定** | 指定リージョンまたはクラウドのみ経由 |
 | `socks5://node-<name>:<token>@127.0.0.1:1080` | **単一ノード固定** | 特定のクラウドインスタンスへ固定送信 |
 
-- **インメモリ `sing-box` バックボーン**：**Shadowsocks-2022**、**VLESS + TLS**、**Trojan + TLS**、**Hysteria2** をサポートし、**`sing-mux` (`smux`)** と **UDP-over-TCP (UoT)** を内蔵。
+- **インメモリ `sing-box` バックボーン**：**Shadowsocks-2022**、**VLESS + TLS**、**Trojan + TLS**、**Hysteria2** をサポートし、**`sing-mux` (`smux`)**・**UDP-over-TCP (UoT)**・**プロトコル対応ヘルスチェック**（Hysteria2 の QUIC トンネル疎通確認 + TCP 周期ディープチェック）・**スライディングウィンドウ自動切替**（60 秒エラー率急増で自動 EIP ホットスワップ）を内蔵。
 - **Clash 共存透過 TUN**：`sing-tun` + gVisor ユーザースペース TCP/IP スタックにより指定 CIDR のみルーティングし、物理 NIC を自動検出して Clash TUN を回避。ワンクリック管理者昇格（macOS `osascript` / Linux `pkexec` / Windows UAC）に対応します。
 
 ### セキュリティ・監査・課金ガード
-- **自動 `/32` セキュリティグループ制限**：自端末のグローバル IP 変化を監視し、クラウド側 SG を `<自端末IP>/32` に自動同期します。
+- **コンソール起動パスワード & 全エンドポイント認証**：CLI と Tauri デスクトップ共通の Go 認証コアを採用。既定では起動ごとに 16 桁のランダムパスワード（`XXXX-XXXX-XXXX-XXXX`）を `<dataDir>/ui_password.txt`（権限 `0600`、macOS トレイからワンクリックコピー可）へ出力し、画面から固定パスワード（ソルト付き `scrypt` 保存・平文自動削除）への切替、IP 別 5 回失敗ロック、API / WebSocket / CSV 全保護、および端末からの復旧コマンド（`--set-ui-password` / `--reset-ui-password` / `PHANTOMRELAY_UI_PASSWORD`）に対応します。
+- **マルチ出口 & デュアルスタック宣言的 SG 同期**：`tcp4` / `tcp6` を厳密分離して直接 IPv4・海外出口 IPv4・ローカル IPv6 を個別検出し、Alibaba Cloud（自動 `phantomrelay-auto-sg` 対応）・Tencent Cloud・AWS の管理ルールを宣言的に同期・古いルールを自動削除（ユーザー既存ルールには非干渉）。任意の IPv6 `/64` 同期・追加 CIDR・ワンクリック即時同期に対応。
 - **ローカル AES-256-GCM 暗号化保管**：すべての AK/SK はローカルマスターキーで暗号化し `~/.phantomrelay/phantomrelay.db` に保存します。
 - **ライブ通信監査 & 出口 IP 履歴**：
   - **ライブ通信**：接続メタデータ、TLS SNI、HTTP リクエスト、遅延をディスクレスで可視化。
   - **出口 IP 履歴**：SQLite に全使用 IP を永続化し、キーワード・プロバイダー・リージョン・状態・期間（1h / 今日 / 24h / 7d）フィルタおよび重複排除一括コピーに対応します。
 - **3 層の放置課金・孤立 EIP 回収ガード**：
-  1. クラウド側 `expire-at` タグ / `AutoReleaseTime` + VM 内ウォッチドッグ；
-  2. バックグラウンド **Reaper** が孤立・期限切れインスタンスを自動回収し、インスタンス破棄・IP 切替時は EIP の非同期アンバインド完了をポーリング確認してから確実に解放；
-  3. 再起動時の未完了ノード自動復旧と、ワンクリック「インスタンス巡回」「緊急破棄」ボタンを常設。
+  1. クラウド側 `expire-at` タグ（リース延長時に同期更新）/ `AutoReleaseTime` + VM 内**アクティビティ連動ウォッチドッグ** + 作成失敗時の即時ロールバック破棄；
+  2. バックグラウンド **Reaper** が孤立・期限切れインスタンスと未使用タグ付き EIP を自動回収し、手動「インスタンス巡回」と「緊急破棄」は無効化済みアカウントの残留リソースも一括掃討；
+  3. **予算超過ハードガード**（警告のみ / 自動スケール停止 / 全ノード自動破棄）+ **macOS 終了時の稼働 VM 確認ダイアログ** + 再起動自動復旧。
 - **課金統計 & マルチクラウド公式請求同期（リアルタイム見積 + 公式照合）**：
   - **ノード作成時のリアルタイム単価自動取得**：Alibaba Cloud ECS `DescribePrice`、Tencent Cloud CVM `InquiryPriceRunInstances`（計算 + 従量通信単価）、AWS EC2 `DescribeSpotPriceHistory` を自動照会し `LIVE` バッジ付きで記録（取得不可時は設定値へ自動フォールバック）。
   - **クラウド公式請求 & 残高のオンデマンド同期**：**Alibaba Cloud BSS**（`QueryAccountBalance` / `QueryAccountBill`）、**Tencent Cloud Billing**（`DescribeAccountBalance` / `DescribeBillSummaryByProduct`）、**AWS Cost Explorer**（`GetCostAndUsage`・手動トリガーのみで不要な API 課金を防止）から残高と当月公式請求額を同期。

@@ -100,6 +100,8 @@ func TestAliyunProviderLifecycleAndRPCv1Signature(t *testing.T) {
 					return jsonResponse(200, `{"AvailableZones":{"AvailableZone":[{"Status":"SoldOut"}]}}`), nil
 				}
 				return jsonResponse(200, `{"AvailableZones":{"AvailableZone":[{"Status":"Available","AvailableResources":{"AvailableResource":[{"SupportedResources":{"SupportedResource":[{"Value":"ecs.e-c1m1.large","Status":"Available"}]}}]}}]}}`), nil
+			case "DescribeSecurityGroupAttribute":
+				return jsonResponse(200, `{"Permissions":{"Permission":[]}}`), nil
 			case "AuthorizeSecurityGroup", "RevokeSecurityGroup", "ModifyInstanceAutoReleaseTime",
 				"UnassociateEipAddress", "ReleaseEipAddress", "AssociateEipAddress", "DeleteInstance":
 				return jsonResponse(200, `{"RequestId":"req-ok"}`), nil

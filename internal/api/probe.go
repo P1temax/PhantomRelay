@@ -233,12 +233,17 @@ func probeSOCKS5UDP(gwAddr, user, pass, host string, port int, timeout time.Dura
 		payload = []byte("PHANTOMRELAY-UDP-PING")
 	}
 
-	// Wrap in SOCKS5 UDP header
-	pkt := make([]byte, 0, 10+len(payload))
+	// Wrap in SOCKS5 UDP header (supports IPv4 ATYP=0x01, IPv6 ATYP=0x04, and Domain ATYP=0x03)
+	pkt := make([]byte, 0, 22+len(payload))
 	pkt = append(pkt, 0x00, 0x00, 0x00)
-	if ip4 := net.ParseIP(host).To4(); ip4 != nil {
-		pkt = append(pkt, 0x01)
-		pkt = append(pkt, ip4...)
+	if ip := net.ParseIP(host); ip != nil {
+		if ip4 := ip.To4(); ip4 != nil {
+			pkt = append(pkt, 0x01)
+			pkt = append(pkt, ip4...)
+		} else {
+			pkt = append(pkt, 0x04)
+			pkt = append(pkt, ip.To16()...)
+		}
 	} else {
 		pkt = append(pkt, 0x03, byte(len(host)))
 		pkt = append(pkt, []byte(host)...)
@@ -333,9 +338,14 @@ func socks5Handshake(conn net.Conn, user, pass string) error {
 
 func buildSocks5Request(cmd byte, host string, port uint16) []byte {
 	req := []byte{0x05, cmd, 0x00}
-	if ip4 := net.ParseIP(host).To4(); ip4 != nil {
-		req = append(req, 0x01)
-		req = append(req, ip4...)
+	if ip := net.ParseIP(host); ip != nil {
+		if ip4 := ip.To4(); ip4 != nil {
+			req = append(req, 0x01)
+			req = append(req, ip4...)
+		} else {
+			req = append(req, 0x04)
+			req = append(req, ip.To16()...)
+		}
 	} else {
 		req = append(req, 0x03, byte(len(host)))
 		req = append(req, []byte(host)...)

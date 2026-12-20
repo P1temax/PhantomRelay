@@ -18,6 +18,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
 
+	"phantomrelay/internal/cloud"
 	"phantomrelay/internal/crypto"
 	"phantomrelay/internal/gateway"
 	"phantomrelay/internal/model"
@@ -27,11 +28,12 @@ import (
 )
 
 type Server struct {
-	store     *store.Store
-	manager   *pool.Manager
-	gw        *gateway.MixedGateway
-	tunMgr    *gateway.TUNManager
-	staticFS  fs.FS
+	store      *store.Store
+	manager    *pool.Manager
+	gw         *gateway.MixedGateway
+	tunMgr     *gateway.TUNManager
+	auth       *AuthManager
+	staticFS   fs.FS
 	onShutdown func()
 
 	wsMu      sync.Mutex
@@ -52,6 +54,10 @@ func NewServer(st *store.Store, mgr *pool.Manager, gw *gateway.MixedGateway, tun
 			CheckOrigin: func(r *http.Request) bool { return true },
 		},
 	}
+}
+
+func (s *Server) SetAuthManager(auth *AuthManager) {
+	s.auth = auth
 }
 
 func (s *Server) StartBroadcaster(ctx context.Context) {
@@ -102,63 +108,76 @@ func (s *Server) broadcastSnapshot() {
 func (s *Server) Handler() http.Handler {
 	r := chi.NewRouter()
 	r.Use(middleware.Recoverer)
-	r.Use(corsMiddleware)
+	r.Use(s.corsMiddleware)
 
-	r.Get("/ws", s.handleWS)
+	r.With(s.requireAuth).Get("/ws", s.handleWS)
 
 	r.Route("/api/v1", func(r chi.Router) {
-		r.Get("/snapshot", s.handleGetSnapshot)
+		// Public auth endpoints (status never exposes secrets or business data)
+		r.Get("/auth/status", s.handleAuthStatus)
+		r.Post("/auth/login", s.handleAuthLogin)
 
-		// Pool config & desired replicas
-		r.Get("/config", s.handleGetConfig)
-		r.Put("/config", s.handleUpdateConfig)
-		r.Post("/pool/scale", s.handleScalePool)
-		r.Post("/pool/emergency-destroy", s.handleEmergencyDestroy)
-		r.Post("/pool/reaper", s.handleRunReaper)
+		// All operational endpoints require valid session token or Tauri internal token
+		r.Group(func(r chi.Router) {
+			r.Use(s.requireAuth)
 
-		// Nodes lifecycle & drag-and-drop reordering
-		r.Get("/nodes", s.handleListNodes)
-		r.Post("/nodes", s.handleCreateNodes)
-		r.Post("/nodes/reorder", s.handleReorderNodes)
-		r.Post("/nodes/{id}/swap-ip", s.handleSwapNodeIP)
-		r.Post("/nodes/{id}/ban-rotate", s.handleBanRotateNode)
-		r.Delete("/nodes/{id}", s.handleDeleteNode)
+			r.Post("/auth/logout", s.handleAuthLogout)
+			r.Put("/auth/password", s.handleAuthPassword)
 
-		// Cloud accounts (multi-cloud credentials)
-		r.Get("/accounts", s.handleListAccounts)
-		r.Post("/accounts", s.handleUpsertAccount)
-		r.Put("/accounts/{id}", s.handleUpsertAccount)
-		r.Post("/accounts/regions", s.handleListAccountRegions)
-		r.Post("/accounts/spot-check", s.handleCheckAccountSpot)
-		r.Post("/accounts/{id}/check", s.handleCheckAccount)
-		r.Delete("/accounts/{id}", s.handleDeleteAccount)
+			r.Get("/snapshot", s.handleGetSnapshot)
 
-		// Provisioning template preview, live audit control, TUN transparent proxy & scan lab
-		r.Get("/provision/preview", s.handleProvisionPreview)
-		r.Post("/tools/probe", s.handleToolsProbe)
-		r.Post("/traffic/clear", s.handleClearTraffic)
-		r.Get("/events", s.handleListEvents)
+			// Pool config & desired replicas
+			r.Get("/config", s.handleGetConfig)
+			r.Put("/config", s.handleUpdateConfig)
+			r.Post("/pool/scale", s.handleScalePool)
+			r.Post("/pool/emergency-destroy", s.handleEmergencyDestroy)
+			r.Post("/pool/reaper", s.handleRunReaper)
+			r.Post("/security/sync", s.handleSyncSecurityGroups)
 
-		// Used exit IP history (SQLite persisted)
-		r.Get("/ip-history", s.handleListIPHistory)
-		r.Delete("/ip-history/{id}", s.handleDeleteIPHistory)
-		r.Post("/ip-history/clear", s.handleClearIPHistory)
+			// Nodes lifecycle & drag-and-drop reordering
+			r.Get("/nodes", s.handleListNodes)
+			r.Post("/nodes", s.handleCreateNodes)
+			r.Post("/nodes/reorder", s.handleReorderNodes)
+			r.Post("/nodes/{id}/swap-ip", s.handleSwapNodeIP)
+			r.Post("/nodes/{id}/ban-rotate", s.handleBanRotateNode)
+			r.Delete("/nodes/{id}", s.handleDeleteNode)
 
-		// Billing & cost statistics (SQLite persisted + live counters + cloud sync)
-		r.Get("/billing/summary", s.handleBillingSummary)
-		r.Put("/billing/budget", s.handleUpdateBillingBudget)
-		r.Post("/billing/clear", s.handleClearBillingHistory)
-		r.Post("/billing/sync-cloud", s.handleSyncCloudBilling)
-		r.Get("/billing/export", s.handleExportBillingCSV)
+			// Cloud accounts (multi-cloud credentials)
+			r.Get("/accounts", s.handleListAccounts)
+			r.Post("/accounts", s.handleUpsertAccount)
+			r.Put("/accounts/{id}", s.handleUpsertAccount)
+			r.Post("/accounts/regions", s.handleListAccountRegions)
+			r.Post("/accounts/spot-check", s.handleCheckAccountSpot)
+			r.Post("/accounts/{id}/check", s.handleCheckAccount)
+			r.Delete("/accounts/{id}", s.handleDeleteAccount)
 
-		// TUN transparent virtual NIC control
-		r.Get("/tun/status", s.handleGetTUNStatus)
-		r.Put("/tun/config", s.handleUpdateTUNConfig)
-		r.Post("/tun/start", s.handleStartTUN)
-		r.Post("/tun/stop", s.handleStopTUN)
+			// Provisioning template preview, live audit control, TUN transparent proxy & scan lab
+			r.Get("/provision/preview", s.handleProvisionPreview)
+			r.Post("/tools/probe", s.handleToolsProbe)
+			r.Post("/traffic/clear", s.handleClearTraffic)
+			r.Get("/events", s.handleListEvents)
 
-		// Loopback-only graceful shutdown hook for Tauri desktop shell (incl. elevated sidecar)
-		r.Post("/system/shutdown", s.handleSystemShutdown)
+			// Used exit IP history (SQLite persisted)
+			r.Get("/ip-history", s.handleListIPHistory)
+			r.Delete("/ip-history/{id}", s.handleDeleteIPHistory)
+			r.Post("/ip-history/clear", s.handleClearIPHistory)
+
+			// Billing & cost statistics (SQLite persisted + live counters + cloud sync)
+			r.Get("/billing/summary", s.handleBillingSummary)
+			r.Put("/billing/budget", s.handleUpdateBillingBudget)
+			r.Post("/billing/clear", s.handleClearBillingHistory)
+			r.Post("/billing/sync-cloud", s.handleSyncCloudBilling)
+			r.Get("/billing/export", s.handleExportBillingCSV)
+
+			// TUN transparent virtual NIC control
+			r.Get("/tun/status", s.handleGetTUNStatus)
+			r.Put("/tun/config", s.handleUpdateTUNConfig)
+			r.Post("/tun/start", s.handleStartTUN)
+			r.Post("/tun/stop", s.handleStopTUN)
+
+			// Loopback-only graceful shutdown hook for Tauri desktop shell (incl. elevated sidecar)
+			r.Post("/system/shutdown", s.handleSystemShutdown)
+		})
 	})
 
 	// Embedded SPA static UI
@@ -287,6 +306,32 @@ func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 	}
 
 	prevCfg, _ := s.store.GetPoolConfig()
+	// Normalize and validate extra allowed CIDRs
+	var cleanedCIDRs []string
+	for _, raw := range cfg.ExtraAllowedCIDRs {
+		for _, part := range strings.Split(raw, ",") {
+			p := strings.TrimSpace(part)
+			if p == "" {
+				continue
+			}
+			norm, _, ok := cloud.NormalizeIngressCIDR(p)
+			if !ok {
+				writeErr(w, http.StatusBadRequest, fmt.Errorf("无效的白名单 IP/CIDR: %q（仅允许公网 IPv4/IPv6 地址或合法网段）", p))
+				return
+			}
+			cleanedCIDRs = append(cleanedCIDRs, norm)
+		}
+	}
+	cfg.ExtraAllowedCIDRs = cleanedCIDRs
+	switch cfg.BudgetGuardAction {
+	case "warn", "block-scale", "auto-destroy":
+	default:
+		if prevCfg.BudgetGuardAction != "" {
+			cfg.BudgetGuardAction = prevCfg.BudgetGuardAction
+		} else {
+			cfg.BudgetGuardAction = "warn"
+		}
+	}
 	normAddr, err := normalizeGatewayAddr(cfg.GatewayListenAddr, prevCfg.GatewayListenAddr)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err)
@@ -317,6 +362,13 @@ func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	go s.manager.ReconcileOnce(context.Background())
 	go s.manager.SyncRotationSchedules()
+	if cfg.AutoSyncPublicIP && (cfg.SyncIPv6Ingress != prevCfg.SyncIPv6Ingress || strings.Join(cfg.ExtraAllowedCIDRs, ",") != strings.Join(prevCfg.ExtraAllowedCIDRs, ",")) {
+		go func() {
+			syncCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			s.manager.SyncAllSecurityGroups(syncCtx, false)
+		}()
+	}
 	writeJSON(w, http.StatusOK, cfg)
 }
 
@@ -371,12 +423,18 @@ func (s *Server) handleEmergencyDestroy(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) handleRunReaper(w http.ResponseWriter, r *http.Request) {
-	reaped, err := s.manager.RunReaper(r.Context())
+	includeDisabled := strings.EqualFold(r.URL.Query().Get("include_disabled"), "true") || r.URL.Query().Get("include_disabled") == "1"
+	reaped, err := s.manager.RunReaperWithOptions(r.Context(), includeDisabled)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"reaped": reaped})
+}
+
+func (s *Server) handleSyncSecurityGroups(w http.ResponseWriter, r *http.Request) {
+	report := s.manager.SyncAllSecurityGroups(r.Context(), true)
+	writeJSON(w, http.StatusOK, report)
 }
 
 func (s *Server) handleListNodes(w http.ResponseWriter, r *http.Request) {
@@ -761,6 +819,7 @@ func (s *Server) handleUpdateBillingBudget(w http.ResponseWriter, r *http.Reques
 		BudgetDailyCNY       *float64 `json:"budget_daily_cny"`
 		BudgetMonthlyCNY     *float64 `json:"budget_monthly_cny"`
 		TrafficPriceCNYPerGB *float64 `json:"traffic_price_cny_per_gb"`
+		BudgetGuardAction    *string  `json:"budget_guard_action"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
@@ -780,11 +839,18 @@ func (s *Server) handleUpdateBillingBudget(w http.ResponseWriter, r *http.Reques
 	if body.TrafficPriceCNYPerGB != nil && *body.TrafficPriceCNYPerGB >= 0 {
 		cfg.TrafficPriceCNYPerGB = *body.TrafficPriceCNYPerGB
 	}
+	if body.BudgetGuardAction != nil {
+		switch *body.BudgetGuardAction {
+		case "warn", "block-scale", "auto-destroy":
+			cfg.BudgetGuardAction = *body.BudgetGuardAction
+		}
+	}
 	if err := s.store.SavePoolConfig(cfg); err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
-	s.manager.Emit("info", "billing", "", fmt.Sprintf("已更新计费预算: 日预算 ¥%.2f / 月预算 ¥%.2f / 流量单价 ¥%.2f/GB", cfg.BudgetDailyCNY, cfg.BudgetMonthlyCNY, cfg.TrafficPriceCNYPerGB))
+	s.manager.Emit("info", "billing", "", fmt.Sprintf("已更新计费预算: 日预算 ¥%.2f / 月预算 ¥%.2f / 流量单价 ¥%.2f/GB / 保护策略=%s", cfg.BudgetDailyCNY, cfg.BudgetMonthlyCNY, cfg.TrafficPriceCNYPerGB, cfg.BudgetGuardAction))
+	go s.manager.ReconcileOnce(context.Background())
 	summary, err := s.manager.BillingSummary(14, 200)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
@@ -861,11 +927,150 @@ func (s *Server) handleExportBillingCSV(w http.ResponseWriter, r *http.Request) 
 	cw.Flush()
 }
 
-func corsMiddleware(next http.Handler) http.Handler {
+func (s *Server) requireAuth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
+		if s.auth == nil || s.auth.ValidateRequest(r) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		writeJSON(w, http.StatusUnauthorized, map[string]any{
+			"error": "未授权访问，请先输入控制台启动密码解锁",
+		})
+	})
+}
+
+func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
+	if s.auth == nil {
+		writeJSON(w, http.StatusOK, AuthStatus{
+			Enabled:       false,
+			Authenticated: true,
+			Mode:          "disabled",
+			CanChange:     false,
+		})
+		return
+	}
+	authed := s.auth.ValidateRequest(r)
+	writeJSON(w, http.StatusOK, s.auth.Status(authed))
+}
+
+func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
+	if s.auth == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"token": "", "status": AuthStatus{Enabled: false, Authenticated: true}})
+		return
+	}
+	var body struct {
+		Password string `json:"password"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	ip := clientIPFromRequest(r)
+	tok, retryAfter, err := s.auth.Login(ip, body.Password)
+	if err != nil {
+		if s.manager != nil {
+			s.manager.Emit("warn", "security", "", fmt.Sprintf("控制台登录失败 (来源 %s): %v", ip, err))
+		}
+		status := http.StatusUnauthorized
+		if retryAfter > 0 {
+			status = http.StatusTooManyRequests
+		}
+		writeJSON(w, status, map[string]any{
+			"error":           err.Error(),
+			"retry_after_sec": retryAfter,
+		})
+		return
+	}
+	if s.manager != nil {
+		s.manager.Emit("info", "security", "", fmt.Sprintf("控制台密码解锁成功 (来源 %s)", ip))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"token":  tok,
+		"status": s.auth.Status(true),
+	})
+}
+
+func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
+	if s.auth != nil {
+		s.auth.Logout(r)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleAuthPassword(w http.ResponseWriter, r *http.Request) {
+	if s.auth == nil {
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("控制台鉴权未启用"))
+		return
+	}
+	var body struct {
+		Action          string `json:"action"` // set-fixed | reset-random
+		CurrentPassword string `json:"current_password"`
+		NewPassword     string `json:"new_password"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	keepTok := extractRequestToken(r)
+	switch body.Action {
+	case "reset-random":
+		plain, err := s.auth.SwitchToEphemeral(body.CurrentPassword, keepTok)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		if s.manager != nil {
+			s.manager.Emit("warn", "security", "", "控制台已切回「每次启动随机密码」模式，并重新生成启动密码写入数据目录")
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":           true,
+			"new_password": plain,
+			"status":       s.auth.Status(true),
+		})
+	default:
+		if err := s.auth.SetFixedPassword(body.CurrentPassword, body.NewPassword, keepTok); err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		if s.manager != nil {
+			s.manager.Emit("success", "security", "", "控制台已更新为固定访问密码（数据库仅存加盐 scrypt 哈希，明文文件已清理）")
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":     true,
+			"status": s.auth.Status(true),
+		})
+	}
+}
+
+func isAllowedOrigin(origin, reqHost string) bool {
+	if origin == "" {
+		return false
+	}
+	lower := strings.ToLower(strings.TrimSpace(origin))
+	if lower == "tauri://localhost" || lower == "http://tauri.localhost" || lower == "https://tauri.localhost" {
+		return true
+	}
+	if strings.HasPrefix(lower, "http://127.0.0.1") || strings.HasPrefix(lower, "http://localhost") ||
+		strings.HasPrefix(lower, "https://127.0.0.1") || strings.HasPrefix(lower, "https://localhost") {
+		return true
+	}
+	if reqHost != "" && (lower == "http://"+strings.ToLower(reqHost) || lower == "https://"+strings.ToLower(reqHost)) {
+		return true
+	}
+	return false
+}
+
+func (s *Server) corsMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		origin := r.Header.Get("Origin")
+		if s.auth == nil {
+			w.Header().Set("Access-Control-Allow-Origin", "*")
+		} else if isAllowedOrigin(origin, r.Host) {
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Set("Vary", "Origin")
+		}
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Internal-Token")
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
 			return

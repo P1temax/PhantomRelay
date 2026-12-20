@@ -276,9 +276,18 @@ func (p *AliyunProvider) CreateInstance(ctx context.Context, req ProvisionReques
 		bw = 10
 	}
 
-	// Ensure SecurityGroup allows only local public IP /32 if configured
-	if req.Account.SecurityGroupID != "" && req.LocalPublicIP != "" {
-		_ = p.SyncSecurityGroup(ctx, req.Account, region, "", req.LocalPublicIP)
+	// Ensure SecurityGroup exists (auto-create/reuse phantomrelay-auto-sg if blank)
+	// and declaratively sync desired ingress CIDRs (IPv4 + optional IPv6).
+	desiredCIDRs := req.EffectiveCIDRs()
+	sgID := strings.TrimSpace(req.Account.SecurityGroupID)
+	if sgID == "" {
+		autoSG, sgErr := p.ensureSecurityGroup(ctx, req.Account, region, req.Account.VSwitchID, desiredCIDRs)
+		if sgErr != nil {
+			return nil, fmt.Errorf("aliyun ensureSecurityGroup (%s): %w", region, sgErr)
+		}
+		sgID = autoSG
+	} else if len(desiredCIDRs) > 0 {
+		_ = p.SyncSecurityGroupCIDRs(ctx, req.Account, region, desiredCIDRs)
 	}
 
 	params := map[string]string{
@@ -303,8 +312,8 @@ func (p *AliyunProvider) CreateInstance(ctx context.Context, req ProvisionReques
 	if req.Account.SpotEnabled {
 		params["SpotStrategy"] = "SpotAsPriceGo"
 	}
-	if req.Account.SecurityGroupID != "" {
-		params["SecurityGroupId"] = req.Account.SecurityGroupID
+	if sgID != "" {
+		params["SecurityGroupId"] = sgID
 	}
 	if req.Account.VSwitchID != "" {
 		params["VSwitchId"] = req.Account.VSwitchID
@@ -323,9 +332,12 @@ func (p *AliyunProvider) CreateInstance(ctx context.Context, req ProvisionReques
 	}
 	instanceID := resp.InstanceIdSets.InstanceIdSet[0]
 
-	// Poll briefly for public IP assignment
+	// Poll briefly for public IP assignment; rollback instance on failure so no orphan VM leaks
 	publicIP, err := p.waitPublicIP(ctx, req.Account, region, instanceID)
 	if err != nil {
+		rbCtx, rbCancel := context.WithTimeout(context.Background(), 45*time.Second)
+		_ = p.DestroyInstance(rbCtx, req.Account, region, instanceID, "")
+		rbCancel()
 		return nil, err
 	}
 
@@ -635,29 +647,260 @@ func (p *AliyunProvider) RenewLease(ctx context.Context, acc model.CloudAccount,
 	}, nil)
 }
 
-func (p *AliyunProvider) SyncSecurityGroup(ctx context.Context, acc model.CloudAccount, region, oldIP, newIP string) error {
-	if acc.SecurityGroupID == "" || newIP == "" {
-		return nil
+func (p *AliyunProvider) findVPCForSG(ctx context.Context, acc model.CloudAccount, region, vswitchID string) string {
+	if vs := strings.TrimSpace(vswitchID); vs != "" {
+		var vsResp struct {
+			VSwitches struct {
+				VSwitch []struct {
+					VpcId string `json:"VpcId"`
+				} `json:"VSwitch"`
+			} `json:"VSwitches"`
+		}
+		if err := p.callVPC(ctx, acc, region, map[string]string{
+			"Action":    "DescribeVSwitches",
+			"RegionId":  region,
+			"VSwitchId": vs,
+		}, &vsResp); err == nil && len(vsResp.VSwitches.VSwitch) > 0 && vsResp.VSwitches.VSwitch[0].VpcId != "" {
+			return vsResp.VSwitches.VSwitch[0].VpcId
+		}
 	}
-	if oldIP != "" && oldIP != newIP {
-		_ = p.callECS(ctx, acc, region, map[string]string{
-			"Action":          "RevokeSecurityGroup",
-			"RegionId":        region,
-			"SecurityGroupId": acc.SecurityGroupID,
-			"IpProtocol":      "all",
-			"PortRange":       "-1/-1",
-			"SourceCidrIp":    oldIP + "/32",
-		}, nil)
+	var vpcResp struct {
+		Vpcs struct {
+			Vpc []struct {
+				VpcId     string `json:"VpcId"`
+				IsDefault bool   `json:"IsDefault"`
+			} `json:"Vpc"`
+		} `json:"Vpcs"`
 	}
-	return p.callECS(ctx, acc, region, map[string]string{
+	if err := p.callVPC(ctx, acc, region, map[string]string{
+		"Action":   "DescribeVpcs",
+		"RegionId": region,
+		"PageSize": "50",
+	}, &vpcResp); err != nil || len(vpcResp.Vpcs.Vpc) == 0 {
+		return ""
+	}
+	for _, v := range vpcResp.Vpcs.Vpc {
+		if v.IsDefault && v.VpcId != "" {
+			return v.VpcId
+		}
+	}
+	return vpcResp.Vpcs.Vpc[0].VpcId
+}
+
+func (p *AliyunProvider) ensureSecurityGroup(ctx context.Context, acc model.CloudAccount, region, vswitchID string, desiredCIDRs []string) (string, error) {
+	vpcID := p.findVPCForSG(ctx, acc, region, vswitchID)
+	descParams := map[string]string{
+		"Action":            "DescribeSecurityGroups",
+		"RegionId":          region,
+		"SecurityGroupName": ManagedSGName,
+		"PageSize":          "50",
+	}
+	if vpcID != "" {
+		descParams["VpcId"] = vpcID
+	}
+	var descResp struct {
+		SecurityGroups struct {
+			SecurityGroup []struct {
+				SecurityGroupId   string `json:"SecurityGroupId"`
+				SecurityGroupName string `json:"SecurityGroupName"`
+			} `json:"SecurityGroup"`
+		} `json:"SecurityGroups"`
+	}
+	sgID := ""
+	if err := p.callECS(ctx, acc, region, descParams, &descResp); err == nil {
+		for _, sg := range descResp.SecurityGroups.SecurityGroup {
+			if sg.SecurityGroupName == ManagedSGName && sg.SecurityGroupId != "" {
+				sgID = sg.SecurityGroupId
+				break
+			}
+		}
+	}
+	if sgID == "" {
+		createParams := map[string]string{
+			"Action":            "CreateSecurityGroup",
+			"RegionId":          region,
+			"SecurityGroupName": ManagedSGName,
+			"Description":       "Auto-managed by PhantomRelay (locks ingress to local gateway CIDRs)",
+		}
+		if vpcID != "" {
+			createParams["VpcId"] = vpcID
+		}
+		var createResp struct {
+			SecurityGroupId string `json:"SecurityGroupId"`
+		}
+		if err := p.callECS(ctx, acc, region, createParams, &createResp); err != nil {
+			return "", err
+		}
+		sgID = createResp.SecurityGroupId
+	}
+	if sgID == "" {
+		return "", fmt.Errorf("failed to resolve aliyun security group")
+	}
+	if len(desiredCIDRs) == 0 {
+		desiredCIDRs = []string{"0.0.0.0/0"}
+	}
+	if err := p.syncSecurityGroupRules(ctx, acc, region, sgID, desiredCIDRs); err != nil {
+		return "", err
+	}
+	return sgID, nil
+}
+
+func (p *AliyunProvider) authorizeAliyunCIDR(ctx context.Context, acc model.CloudAccount, region, sgID, cidr string, isV6 bool) error {
+	params := map[string]string{
 		"Action":          "AuthorizeSecurityGroup",
 		"RegionId":        region,
-		"SecurityGroupId": acc.SecurityGroupID,
+		"SecurityGroupId": sgID,
 		"IpProtocol":      "all",
 		"PortRange":       "-1/-1",
-		"SourceCidrIp":    newIP + "/32",
-		"Description":     "phantomrelay-local-gateway",
-	}, nil)
+		"Policy":          "accept",
+		"Description":     ManagedSGDescription,
+	}
+	if isV6 {
+		params["Ipv6SourceCidrIp"] = cidr
+	} else {
+		params["SourceCidrIp"] = cidr
+	}
+	err := p.callECS(ctx, acc, region, params, nil)
+	if err != nil && (strings.Contains(strings.ToLower(err.Error()), "duplicate") || strings.Contains(err.Error(), "AlreadyExist")) {
+		return nil
+	}
+	return err
+}
+
+func (p *AliyunProvider) revokeAliyunCIDR(ctx context.Context, acc model.CloudAccount, region, sgID, cidr string, isV6 bool) error {
+	params := map[string]string{
+		"Action":          "RevokeSecurityGroup",
+		"RegionId":        region,
+		"SecurityGroupId": sgID,
+		"IpProtocol":      "all",
+		"PortRange":       "-1/-1",
+		"Policy":          "accept",
+	}
+	if isV6 {
+		params["Ipv6SourceCidrIp"] = cidr
+	} else {
+		params["SourceCidrIp"] = cidr
+	}
+	return p.callECS(ctx, acc, region, params, nil)
+}
+
+func (p *AliyunProvider) syncSecurityGroupRules(ctx context.Context, acc model.CloudAccount, region, sgID string, desiredCIDRs []string) error {
+	v4List, v6List := SplitCIDRsByFamily(desiredCIDRs)
+	if len(v4List) == 0 && len(v6List) == 0 {
+		return nil
+	}
+	desiredV4 := make(map[string]struct{}, len(v4List))
+	for _, c := range v4List {
+		desiredV4[c] = struct{}{}
+	}
+	desiredV6 := make(map[string]struct{}, len(v6List))
+	for _, c := range v6List {
+		desiredV6[c] = struct{}{}
+	}
+
+	existingV4 := make(map[string]struct{})
+	existingV6 := make(map[string]struct{})
+	var attrResp struct {
+		Permissions struct {
+			Permission []struct {
+				Direction        string `json:"Direction"`
+				IpProtocol       string `json:"IpProtocol"`
+				SourceCidrIp     string `json:"SourceCidrIp"`
+				Ipv6SourceCidrIp string `json:"Ipv6SourceCidrIp"`
+				Description      string `json:"Description"`
+			} `json:"Permission"`
+		} `json:"Permissions"`
+	}
+	if err := p.callECS(ctx, acc, region, map[string]string{
+		"Action":          "DescribeSecurityGroupAttribute",
+		"RegionId":        region,
+		"SecurityGroupId": sgID,
+		"Direction":       "ingress",
+	}, &attrResp); err == nil {
+		for _, perm := range attrResp.Permissions.Permission {
+			if perm.Description != ManagedSGDescription {
+				continue
+			}
+			if c, isV6, ok := NormalizeIngressCIDR(perm.SourceCidrIp); ok && !isV6 {
+				existingV4[c] = struct{}{}
+			}
+			if c, isV6, ok := NormalizeIngressCIDR(perm.Ipv6SourceCidrIp); ok && isV6 {
+				existingV6[c] = struct{}{}
+			}
+		}
+	}
+
+	// Add missing rules first so active traffic is never interrupted during IP rotation
+	var firstErr error
+	for _, c := range v4List {
+		if _, exists := existingV4[c]; !exists {
+			if err := p.authorizeAliyunCIDR(ctx, acc, region, sgID, c, false); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	for _, c := range v6List {
+		if _, exists := existingV6[c]; !exists {
+			if err := p.authorizeAliyunCIDR(ctx, acc, region, sgID, c, true); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	if firstErr != nil {
+		return firstErr
+	}
+
+	// Revoke stale PhantomRelay-managed rules only (never touch user-owned rules)
+	for c := range existingV4 {
+		if _, want := desiredV4[c]; !want {
+			_ = p.revokeAliyunCIDR(ctx, acc, region, sgID, c, false)
+		}
+	}
+	for c := range existingV6 {
+		if _, want := desiredV6[c]; !want {
+			_ = p.revokeAliyunCIDR(ctx, acc, region, sgID, c, true)
+		}
+	}
+	return nil
+}
+
+// SyncSecurityGroupCIDRs declaratively aligns PhantomRelay-managed ingress rules (IPv4 + IPv6)
+// in the configured or auto-managed Aliyun SecurityGroup.
+func (p *AliyunProvider) SyncSecurityGroupCIDRs(ctx context.Context, acc model.CloudAccount, region string, desiredCIDRs []string) error {
+	if len(desiredCIDRs) == 0 {
+		return nil
+	}
+	if region == "" && len(acc.Regions) > 0 {
+		region = acc.Regions[0]
+	}
+	if region == "" {
+		region = "cn-hangzhou"
+	}
+	sgID := strings.TrimSpace(acc.SecurityGroupID)
+	if sgID == "" {
+		_, err := p.ensureSecurityGroup(ctx, acc, region, acc.VSwitchID, desiredCIDRs)
+		return err
+	}
+	return p.syncSecurityGroupRules(ctx, acc, region, sgID, desiredCIDRs)
+}
+
+func (p *AliyunProvider) SyncSecurityGroup(ctx context.Context, acc model.CloudAccount, region, oldIP, newIP string) error {
+	newCIDR, newV6, ok := NormalizeIngressCIDR(newIP)
+	if !ok {
+		return nil
+	}
+	sgID := strings.TrimSpace(acc.SecurityGroupID)
+	if sgID == "" {
+		_, err := p.ensureSecurityGroup(ctx, acc, region, acc.VSwitchID, []string{newCIDR})
+		return err
+	}
+	if err := p.authorizeAliyunCIDR(ctx, acc, region, sgID, newCIDR, newV6); err != nil {
+		return err
+	}
+	if oldCIDR, oldV6, oldOK := NormalizeIngressCIDR(oldIP); oldOK && oldCIDR != newCIDR {
+		_ = p.revokeAliyunCIDR(ctx, acc, region, sgID, oldCIDR, oldV6)
+	}
+	return nil
 }
 
 func (p *AliyunProvider) ListManagedInstances(ctx context.Context, acc model.CloudAccount) ([]ManagedInstance, error) {

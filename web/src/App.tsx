@@ -6,6 +6,7 @@ import {
   ChevronDown,
   Copy,
   Languages,
+  Lock,
   Monitor,
   Moon,
   Radio,
@@ -14,9 +15,11 @@ import {
 } from 'lucide-react'
 import logoImg from '@/assets/logo.png'
 import { isTauriRuntime } from '@/lib/env'
+import { getAuthMessages } from '@/lib/authI18n'
 import { useI18n, usePhantomRelayStore } from '@/store/usePhantomRelayStore'
 import type { LanguageMode } from '@/lib/i18n'
 import { shortLabelFor } from '@/lib/locales'
+import { AuthGate } from '@/components/AuthGate'
 import { SidebarPanel } from '@/components/SidebarPanel'
 import { NodePoolView } from '@/components/NodePoolView'
 import { TunPanelView } from '@/components/TunPanelView'
@@ -36,6 +39,10 @@ export function App() {
   const {
     activeTab,
     snapshot,
+    authStatus,
+    authChecking,
+    checkAuthStatus,
+    logoutConsole,
     theme,
     resolvedTheme,
     initTheme,
@@ -48,18 +55,29 @@ export function App() {
     fetchInitial,
   } = usePhantomRelayStore()
   const { t, language, resolvedLanguage, setLanguage } = useI18n()
+  const am = getAuthMessages(resolvedLanguage)
+
+  const isLocked = Boolean(authStatus?.enabled && !authStatus.authenticated)
+  const isReady = !authChecking && !isLocked
 
   useEffect(() => {
     const stopThemeSync = initTheme()
     const stopLangSync = initLanguage()
-    fetchInitial()
-    const disconnect = connectWS()
+    void checkAuthStatus()
     return () => {
       stopThemeSync()
       stopLangSync()
+    }
+  }, [initTheme, initLanguage, checkAuthStatus])
+
+  useEffect(() => {
+    if (!isReady) return
+    void fetchInitial()
+    const disconnect = connectWS()
+    return () => {
       disconnect()
     }
-  }, [initTheme, initLanguage, fetchInitial, connectWS])
+  }, [isReady, fetchInitial, connectWS])
 
   const langOptions: { value: LanguageMode; label: string }[] = [
     {
@@ -119,7 +137,8 @@ export function App() {
         <div data-tauri-drag-region className="flex-1 self-stretch" />
 
         <div className="flex items-center gap-1.5">
-          {/* Quick-copy Local Gateway Dropdown */}
+          {/* Quick-copy Local Gateway Dropdown (hidden while locked) */}
+          {isReady && (
           <DropdownMenu.Root>
             <DropdownMenu.Trigger asChild>
               <Button
@@ -160,6 +179,7 @@ export function App() {
               </DropdownMenu.Content>
             </DropdownMenu.Portal>
           </DropdownMenu.Root>
+          )}
 
           {/* Language Selector */}
           <DropdownMenu.Root>
@@ -196,6 +216,19 @@ export function App() {
             </DropdownMenu.Portal>
           </DropdownMenu.Root>
 
+          {/* Lock Console Button (when password auth is active & unlocked) */}
+          {isReady && authStatus?.enabled && (
+            <Button
+              variant="ghost"
+              size="icon"
+              className="text-muted-foreground hover:text-foreground"
+              onClick={() => void logoutConsole()}
+              title={am.lockConsoleTitle}
+            >
+              <Lock className="h-3.5 w-3.5" />
+            </Button>
+          )}
+
           {/* Theme Switcher */}
           <Button
             variant="ghost"
@@ -221,41 +254,51 @@ export function App() {
         </div>
       </header>
 
-      {/* Main Content Area: Clean Sidebar + Spacious Workspace */}
-      <div className="flex flex-1 min-h-0 overflow-hidden">
-        <aside className="w-[204px] shrink-0 border-r border-border/80 bg-card/40">
-          <SidebarPanel />
-        </aside>
+      {/* Main Content Area: Auth Gate when locked, otherwise Clean Sidebar + Workspace */}
+      {authChecking ? (
+        <div className="flex flex-1 items-center justify-center text-xs text-muted-foreground">
+          PhantomRelay...
+        </div>
+      ) : isLocked ? (
+        <AuthGate />
+      ) : (
+        <>
+          <div className="flex flex-1 min-h-0 overflow-hidden">
+            <aside className="w-[204px] shrink-0 border-r border-border/80 bg-card/40">
+              <SidebarPanel />
+            </aside>
 
-        <main className="flex flex-1 flex-col min-w-0 overflow-hidden bg-background">
-          <div className="flex-1 min-h-0 overflow-hidden">
-            <AnimatePresence mode="wait">
-              <motion.div
-                key={activeTab}
-                initial={{ opacity: 0, y: 4 }}
-                animate={{ opacity: 1, y: 0 }}
-                exit={{ opacity: 0, y: -4 }}
-                transition={{ duration: 0.12 }}
-                className="h-full overflow-hidden"
-              >
-                {activeTab === 'nodes' && <NodePoolView />}
-                {activeTab === 'tun' && <TunPanelView />}
-                {activeTab === 'lab' && <ProbeLabView />}
-                {activeTab === 'audit' && <LiveAuditView mode="traffic" />}
-                {activeTab === 'ip-history' && <LiveAuditView mode="ips" />}
-                {activeTab === 'events' && <LiveAuditView mode="events" />}
-                {activeTab === 'billing' && <BillingView />}
-                {activeTab === 'accounts' && <AccountsPageView />}
-                {activeTab === 'policy' && <PolicySettingsView />}
-                {activeTab === 'templates' && <TemplatesPageView />}
-              </motion.div>
-            </AnimatePresence>
+            <main className="flex flex-1 flex-col min-w-0 overflow-hidden bg-background">
+              <div className="flex-1 min-h-0 overflow-hidden">
+                <AnimatePresence mode="wait">
+                  <motion.div
+                    key={activeTab}
+                    initial={{ opacity: 0, y: 4 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    exit={{ opacity: 0, y: -4 }}
+                    transition={{ duration: 0.12 }}
+                    className="h-full overflow-hidden"
+                  >
+                    {activeTab === 'nodes' && <NodePoolView />}
+                    {activeTab === 'tun' && <TunPanelView />}
+                    {activeTab === 'lab' && <ProbeLabView />}
+                    {activeTab === 'audit' && <LiveAuditView mode="traffic" />}
+                    {activeTab === 'ip-history' && <LiveAuditView mode="ips" />}
+                    {activeTab === 'events' && <LiveAuditView mode="events" />}
+                    {activeTab === 'billing' && <BillingView />}
+                    {activeTab === 'accounts' && <AccountsPageView />}
+                    {activeTab === 'policy' && <PolicySettingsView />}
+                    {activeTab === 'templates' && <TemplatesPageView />}
+                  </motion.div>
+                </AnimatePresence>
+              </div>
+            </main>
           </div>
-        </main>
-      </div>
 
-      {/* Collapsible Bottom Console & Status Bar */}
-      <TelemetryPanel />
+          {/* Collapsible Bottom Console & Status Bar */}
+          <TelemetryPanel />
+        </>
+      )}
 
       {/* Motion Animated Toast Stack */}
       <div className="pointer-events-none fixed bottom-10 right-4 z-50 flex flex-col gap-2">

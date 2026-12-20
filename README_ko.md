@@ -101,19 +101,20 @@ flowchart TD
 | `socks5://region-tokyo:<token>@127.0.0.1:1080` | **리전 / 프로바이더 필터** | 지정한 리전 또는 클라우드 노드로만 트래픽 라우팅 |
 | `socks5://node-<name>:<token>@127.0.0.1:1080` | **단일 노드 고정** | 특정 클라우드 인스턴스로 트래픽 고정 |
 
-- **인메모리 `sing-box` 백본**: **Shadowsocks-2022**, **VLESS + TLS**, **Trojan + TLS**, **Hysteria2** 지원 및 **`sing-mux` (`smux`)** · **UDP-over-TCP (UoT)** 내장.
+- **인메모리 `sing-box` 백본**: **Shadowsocks-2022**, **VLESS + TLS**, **Trojan + TLS**, **Hysteria2** 지원 및 **`sing-mux` (`smux`)** · **UDP-over-TCP (UoT)** · **프로토콜 인식 헬스 프로브**(Hysteria2 QUIC 터널 프로브 + TCP 주기적 딥 터널 검증) · **슬라이딩 윈도우 자동 차단 감지 교체**(60초 오류율 급증 시 자동 EIP 핫스왑) 내장.
 - **Clash 호환 투명 TUN**: `sing-tun` + gVisor 유저스페이스 TCP/IP 스택으로 지정 CIDR만 라우팅하고 물리 NIC를 자동 감지해 Clash TUN을 우회하며 원클릭 관리자 권한 상승(macOS `osascript` / Linux `pkexec` / Windows UAC)을 지원합니다.
 
 ### 보안, 감사 및 과금 보호
-- **자동 `/32` 보안 그룹 화이트리스트**: 로컬 공인 IP를 지속 감시하여 클라우드 보안 그룹을 `<내 IP>/32`로 자동 잠금합니다.
+- **콘솔 시작 비밀번호 및 전체 엔드포인트 인증**: CLI와 Tauri 데스크톱이 동일한 Go 인증 코어를 공유합니다. 기본값으로 실행 시마다 16자리 랜덤 비밀번호(`XXXX-XXXX-XXXX-XXXX`)를 `<dataDir>/ui_password.txt`(권한 `0600`, macOS 트레이 원클릭 복사 지원)에 생성하며, 콘솔에서 고정 비밀번호 전환(솔트 `scrypt` 해시 저장 및 평문 파일 자동 삭제), IP별 5회 실패 잠금, API / WebSocket / CSV 전체 인증 및 백엔드 CLI 복구(`--set-ui-password` / `--reset-ui-password` / `PHANTOMRELAY_UI_PASSWORD`)를 지원합니다.
+- **멀티 출구 듀얼스택 선언적 SG 동기화**: `tcp4` / `tcp6`를 엄격히 분리해 국내 직결 IPv4, 해외 프록시 IPv4, 로컬 IPv6를 독립 감지하며, Alibaba Cloud(자동 `phantomrelay-auto-sg` 지원)·Tencent Cloud·AWS 보안 그룹의 관리 규칙을 선언적으로 정렬 및 만료 규칙 자동 정리(사용자 기존 규칙 미침범). 선택적 IPv6 `/64` 동기화, 추가 CIDR 및 원클릭 즉시 동기화를 제공합니다.
 - **로컬 AES-256-GCM 금고**: 모든 클라우드 AK/SK는 로컬 마스터 키로 암호화되어 `~/.phantomrelay/phantomrelay.db`에 저장됩니다.
 - **실시간 트래픽 감사 & 출구 IP 이력**:
   - **실시간 트래픽**: 연결 메타데이터, TLS SNI, HTTP 요청, 지연 시간을 디스크 저장 없이 실시간 캡처합니다.
   - **출구 IP 이력**: SQLite에 사용된 모든 출구 IP를 기록하며 키워드/프로바이더/리전/상태/기간(1h, 오늘, 24h, 7d) 필터 및 중복 제거 일괄 복사를 지원합니다.
 - **3중 고아 인스턴스 및 유휴 EIP 과금 방지**:
-  1. 클라우드 `expire-at` 태그 / `AutoReleaseTime` + VM 내부 TTL 워치독;
-  2. 백그라운드 **Reaper**가 고아/만료 인스턴스를 자동 정리하며, 인스턴스 종료 및 IP 교체 시 EIP 비동기 해제가 완료될 때까지 폴링 후 확실히 반납;
-  3. 재시작 시 미완료 노드 자동 복구 및 툴바 원클릭 **인스턴스 점검** / **긴급 삭제** 버튼 제공.
+  1. 클라우드 `expire-at` 태그(리스 연장 시 동기 갱신) / `AutoReleaseTime` + VM 내부 **활성 연결 감지 워치독** + 생성 실패 시 즉시 트랜잭션 롤백 파기;
+  2. 백그라운드 **Reaper**가 고아/만료 인스턴스 및 미연결 태그 EIP를 자동 정리하며, 수동 **인스턴스 점검** / **긴급 삭제** 시 비활성 계정의 잔류 리소스까지 빈틈없이 청소;
+  3. **예산 초과 하드 가드**(경고만 / 자동 확장 차단 / 전체 자동 파기) + **macOS 종료 시 실행 중 클라우드 VM 확인 다이얼로그** + 재시작 자동 복구.
 - **과금 통계 및 멀티클라우드 공식 청구 동기화 (실시간 단가 + 공식 대조)**:
   - **노드 생성 시 클라우드 실시간 단가 자동 반영**: Alibaba Cloud ECS `DescribePrice`, Tencent Cloud CVM `InquiryPriceRunInstances`(컴퓨팅 + GB당 트래픽 단가), AWS EC2 `DescribeSpotPriceHistory`를 자동 조회하여 `LIVE` 배지로 기록(조회 실패 시 계정 설정 추정치로 자동 폴백).
   - **클라우드 공식 청구서 및 잔액 온디맨드 동기화**: **Alibaba Cloud BSS**(`QueryAccountBalance` / `QueryAccountBill`), **Tencent Cloud Billing**(`DescribeAccountBalance` / `DescribeBillSummaryByProduct`), **AWS Cost Explorer**(`GetCostAndUsage`, 수동 트리거 전용으로 불필요한 API 과금 방지)에서 실시간 잔액과 당월 공식 청구액을 동기화합니다.

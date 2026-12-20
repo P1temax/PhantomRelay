@@ -17,23 +17,110 @@ import (
 	"phantomrelay/internal/model"
 )
 
+// ErrorWindow tracks a rolling 60-second window (12 x 5s buckets) of dial/relay outcomes
+// for passive health checking and automatic ban/rate-limit rotation.
+type ErrorWindow struct {
+	mu      sync.Mutex
+	buckets [12]struct {
+		slot int64
+		ok   int64
+		fail int64
+	}
+}
+
+func NewErrorWindow() *ErrorWindow {
+	return &ErrorWindow{}
+}
+
+func (w *ErrorWindow) Record(success bool) {
+	if w == nil {
+		return
+	}
+	nowSlot := time.Now().Unix() / 5
+	idx := int(nowSlot % 12)
+	w.mu.Lock()
+	if w.buckets[idx].slot != nowSlot {
+		w.buckets[idx].slot = nowSlot
+		w.buckets[idx].ok = 0
+		w.buckets[idx].fail = 0
+	}
+	if success {
+		w.buckets[idx].ok++
+	} else {
+		w.buckets[idx].fail++
+	}
+	w.mu.Unlock()
+}
+
+func (w *ErrorWindow) Stats() (total int64, errs int64, rate float64) {
+	if w == nil {
+		return 0, 0, 0
+	}
+	nowSlot := time.Now().Unix() / 5
+	minSlot := nowSlot - 11
+	w.mu.Lock()
+	var okSum, failSum int64
+	for i := range w.buckets {
+		if w.buckets[i].slot >= minSlot && w.buckets[i].slot <= nowSlot {
+			okSum += w.buckets[i].ok
+			failSum += w.buckets[i].fail
+		}
+	}
+	w.mu.Unlock()
+	total = okSum + failSum
+	errs = failSum
+	if total > 0 {
+		rate = float64(errs) / float64(total)
+	}
+	return total, errs, rate
+}
+
+func (w *ErrorWindow) Reset() {
+	if w == nil {
+		return
+	}
+	w.mu.Lock()
+	for i := range w.buckets {
+		w.buckets[i].slot = 0
+		w.buckets[i].ok = 0
+		w.buckets[i].fail = 0
+	}
+	w.mu.Unlock()
+}
+
 // OutboundSlot wraps an isolated, hot-swappable sing-box Outbound instance for one cloud node.
 type OutboundSlot struct {
 	Node             model.Node
 	Box              *box.Box
 	Outbound         adapter.Outbound
 	Limiter          *NodeLimiter
+	Window           *ErrorWindow
 	ConsecutiveFails int
 
-	TotalConns  atomic.Int64
-	BytesTx     atomic.Int64
-	BytesRx     atomic.Int64
-	UDPPackets  atomic.Int64
-	ErrorsCount atomic.Int64
-	latencyMs   atomic.Int64
-	maxActive   atomic.Int64
-	ready       atomic.Bool
-	draining    atomic.Bool
+	TotalConns    atomic.Int64
+	BytesTx       atomic.Int64
+	BytesRx       atomic.Int64
+	UDPPackets    atomic.Int64
+	ErrorsCount   atomic.Int64
+	ProbeRound    atomic.Int64
+	LastAutoBanAt atomic.Int64
+	latencyMs     atomic.Int64
+	maxActive     atomic.Int64
+	ready         atomic.Bool
+	draining      atomic.Bool
+}
+
+func (s *OutboundSlot) RecordSuccess() {
+	if s.Window != nil {
+		s.Window.Record(true)
+	}
+}
+
+func (s *OutboundSlot) RecordFailure() {
+	s.ErrorsCount.Add(1)
+	if s.Window != nil {
+		s.Window.Record(false)
+	}
 }
 
 func (s *OutboundSlot) LatencyMs() int64 {
@@ -56,6 +143,54 @@ func (s *OutboundSlot) DialTCP(ctx context.Context, addr string) (net.Conn, erro
 func (s *OutboundSlot) ListenUDP(ctx context.Context, addr string) (net.PacketConn, error) {
 	dest := M.ParseSocksaddr(addr)
 	return s.Outbound.ListenPacket(ctx, dest)
+}
+
+// ProbeHealth performs a protocol-aware liveness check and returns measured RTT in ms.
+//   - Hysteria2 (UDP/QUIC): dials through the real sing-box QUIC tunnel so UDP-only nodes work cleanly.
+//   - TCP protocols (SS2022/VLESS/Trojan): fast TCP handshake, plus optional end-to-end tunnel
+//     verification when deepCheck is true to catch wedged sing-box daemons with open ports.
+func (s *OutboundSlot) ProbeHealth(ctx context.Context, deepCheck bool) (int64, error) {
+	if s.Node.Protocol == model.ProtocolHysteria2 {
+		return s.probeTunnel(ctx)
+	}
+	rtt, err := s.ProbeTCPPort(ctx)
+	if err != nil {
+		return 0, err
+	}
+	if deepCheck && s.Node.Provider != model.ProviderLocalSim {
+		if tRtt, tErr := s.probeTunnel(ctx); tErr != nil {
+			return 0, fmt.Errorf("tunnel deep probe failed: %w", tErr)
+		} else if tRtt > 0 {
+			return tRtt, nil
+		}
+	}
+	return rtt, nil
+}
+
+func (s *OutboundSlot) probeTunnel(ctx context.Context) (int64, error) {
+	targets := []string{"223.5.5.5:53", "1.1.1.1:80"}
+	if s.Node.Provider == model.ProviderLocalSim {
+		// In local-sim unit tests (which may run offline), probe the local node's own loopback port
+		// or a fast local listener via the tunnel so QUIC/sing-box handshake is still exercised.
+		targets = append([]string{"223.5.5.5:53", "1.1.1.1:80"}, net.JoinHostPort("127.0.0.1", fmt.Sprintf("%d", s.Node.ListenPort)))
+	}
+	var lastErr error
+	for _, target := range targets {
+		pCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+		start := time.Now()
+		conn, err := s.DialTCP(pCtx, target)
+		cancel()
+		if err == nil {
+			_ = conn.Close()
+			ms := time.Since(start).Milliseconds()
+			if ms < 1 {
+				ms = 1
+			}
+			return ms, nil
+		}
+		lastErr = err
+	}
+	return 0, lastErr
 }
 
 // ProbeTCPPort verifies TCP reachability of host:port and measures RTT in milliseconds.
@@ -359,6 +494,7 @@ func buildSingBoxSlot(node model.Node, cfg model.PoolConfig, bindIface string) (
 		Box:      b,
 		Outbound: ob,
 		Limiter:  lim,
+		Window:   NewErrorWindow(),
 	}
 	slot.ready.Store(node.Status == "" || node.Status == model.StatusActive)
 	slot.maxActive.Store(int64(maxInt(cfg.MaxActiveConnPerNode, 1)))

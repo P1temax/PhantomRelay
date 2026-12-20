@@ -133,6 +133,10 @@ func RenderCloudInit(p NodeBootstrapParams) (string, error) {
 	if ttlSec <= 0 {
 		ttlSec = 7200
 	}
+	hardCapSec := ttlSec * 4
+	if hardCapSec < 86400 {
+		hardCapSec = 86400
+	}
 
 	needsTLS := p.Protocol == model.ProtocolVLESSTLS || p.Protocol == model.ProtocolTrojanTLS || p.Protocol == model.ProtocolHysteria2
 	tlsBlock := ""
@@ -175,19 +179,25 @@ SB_URLS=(
 )
 DOWNLOADED=0
 for u in "${SB_URLS[@]}"; do
-  if curl -fsSL --retry 2 --connect-timeout 8 --max-time 35 "$u" -o sing-box.tar.gz && tar -tzf sing-box.tar.gz >/dev/null 2>&1; then
-    DOWNLOADED=1
-    break
+  rm -rf sing-box.tar.gz sb-unpack
+  if curl -fsSL --retry 2 --connect-timeout 8 --max-time 35 "$u" -o sing-box.tar.gz; then
+    mkdir -p sb-unpack
+    if tar -xzf sing-box.tar.gz -C sb-unpack >/dev/null 2>&1; then
+      SB_BIN="$(find sb-unpack -maxdepth 3 -type f -name sing-box | head -n 1 || true)"
+      if [ -n "$SB_BIN" ] && chmod +x "$SB_BIN" && "$SB_BIN" version >/dev/null 2>&1; then
+        install -m 0755 "$SB_BIN" /usr/local/bin/sing-box
+        DOWNLOADED=1
+        break
+      fi
+    fi
   fi
-  rm -f sing-box.tar.gz
 done
+rm -rf sing-box.tar.gz sb-unpack
 if [ "$DOWNLOADED" -ne 1 ]; then
-  echo "failed to download sing-box from all mirrors" >&2
+  echo "failed to download verified sing-box binary from all mirrors" >&2
   exit 1
 fi
-tar -xzf sing-box.tar.gz
-install -m 0755 sing-box-*/sing-box /usr/local/bin/sing-box
-rm -rf sing-box*
+/usr/local/bin/sing-box version || true
 %s
 # 3. Write sing-box server configuration
 cat <<'EOF' > /etc/sing-box/config.json
@@ -215,9 +225,30 @@ EOF
 systemctl daemon-reload
 systemctl enable --now phantomrelay-node.service
 
-# 5. Dead-man watchdog: stop proxy daemon after TTL if lease is not renewed
-nohup bash -c "sleep %d && systemctl stop phantomrelay-node.service" >/dev/null 2>&1 &
-`, mirror, tlsBlock, sbConfig, p.NodeName, ttlSec)
+# 5. Activity-aware dead-man watchdog:
+# After initial TTL, keeps extending in 5m increments (up to hard cap) while active sockets
+# exist on the proxy port so lease renewals never get prematurely killed; stops cleanly if idle/orphaned.
+cat <<'EOF' > /opt/phantomrelay/watchdog.sh
+#!/bin/bash
+INITIAL_TTL=%d
+HARD_CAP=%d
+PORT=%d
+sleep "$INITIAL_TTL"
+ELAPSED=$INITIAL_TTL
+while [ "$ELAPSED" -lt "$HARD_CAP" ]; do
+  if ss -Htn state established "( sport = :$PORT )" 2>/dev/null | grep -q . || \
+     ss -Hun "( sport = :$PORT )" 2>/dev/null | grep -q .; then
+    sleep 300
+    ELAPSED=$((ELAPSED + 300))
+  else
+    break
+  fi
+done
+systemctl stop phantomrelay-node.service
+EOF
+chmod +x /opt/phantomrelay/watchdog.sh
+nohup /opt/phantomrelay/watchdog.sh >/dev/null 2>&1 &
+`, mirror, tlsBlock, sbConfig, p.NodeName, ttlSec, hardCapSec, p.ListenPort)
 
 	return script, nil
 }

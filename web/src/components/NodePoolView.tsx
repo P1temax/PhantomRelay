@@ -433,9 +433,17 @@ export function NodePoolView() {
       key: 'cost',
       label: t.nodes.kpiCost,
       value: `¥${(snapshot?.estimated_hourly_cost_cny ?? 0).toFixed(2)}/h`,
-      sub: t.nodes.kpiSgLock(snapshot?.local_public_ip ?? '127.0.0.1'),
+      sub: (() => {
+        const cidrs = snapshot?.allowed_ingress_cidrs ?? []
+        const base =
+          snapshot?.local_public_ip && snapshot.local_public_ip !== '127.0.0.1'
+            ? snapshot.local_public_ip
+            : cidrs[0] ?? '127.0.0.1'
+        const suffix = cidrs.length > 1 ? ` (+${cidrs.length - 1})` : ''
+        return `${t.nodes.kpiSgLock(base)}${suffix}`
+      })(),
       icon: Coins,
-      color: 'text-amber-500',
+      color: snapshot?.budget_guard_triggered ? 'text-rose-500' : 'text-amber-500',
     },
   ]
 

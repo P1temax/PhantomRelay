@@ -282,7 +282,7 @@ func (m *Manager) rotateBySwapEIP(ctx context.Context, cfg model.PoolConfig, tar
 	if target.Provider == model.ProviderLocalSim {
 		probeWait = 150 * time.Millisecond
 	}
-	rtt, ready := probeNodeReadiness(ctx, *target, 5, probeWait)
+	rtt, ready := m.probeNewNodeReadiness(ctx, *target, 5, probeWait)
 	if !ready {
 		return fmt.Errorf("new EIP %s:%d readiness probe timed out", target.DialHost, target.ListenPort)
 	}

@@ -9,6 +9,7 @@ require (
 	github.com/sagernet/sing v0.4.3
 	github.com/sagernet/sing-box v1.9.7
 	github.com/sagernet/sing-tun v0.3.3
+	golang.org/x/crypto v0.23.0
 	modernc.org/sqlite v1.29.10
 )
 
@@ -69,7 +70,6 @@ require (
 	go.uber.org/multierr v1.11.0 // indirect
 	go.uber.org/zap v1.27.0 // indirect
 	go4.org/netipx v0.0.0-20231129151722-fdeea329fbba // indirect
-	golang.org/x/crypto v0.23.0 // indirect
 	golang.org/x/exp v0.0.0-20240416160154-fe59bbe5cc7f // indirect
 	golang.org/x/mod v0.18.0 // indirect
 	golang.org/x/net v0.25.0 // indirect

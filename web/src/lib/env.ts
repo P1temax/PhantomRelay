@@ -20,12 +20,14 @@ export function apiUrl(path: string): string {
   return path
 }
 
-export function wsUrl(): string {
-  if (isTauriRuntime()) {
-    return TAURI_SIDECAR_WS
+export function wsUrl(token?: string | null): string {
+  const base = isTauriRuntime()
+    ? TAURI_SIDECAR_WS
+    : `${window.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${window.location.host}/ws`
+  if (token) {
+    return `${base}?token=${encodeURIComponent(token)}`
   }
-  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-  return `${proto}//${window.location.host}/ws`
+  return base
 }
 
 export async function invokeTauri<T = unknown>(

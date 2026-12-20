@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { motion } from 'motion/react'
-import { Cloud, Code2, RefreshCw, Save, Shield, SlidersHorizontal, Zap } from 'lucide-react'
+import { Cloud, Code2, Copy, KeyRound, RefreshCw, Save, Shield, SlidersHorizontal, Sparkles, Terminal, Zap } from 'lucide-react'
+import { getAuthMessages } from '@/lib/authI18n'
 import {
   useI18n,
   usePhantomRelayStore,
@@ -8,9 +9,9 @@ import {
 } from '@/store/usePhantomRelayStore'
 import { AccountsView } from '@/components/AccountsView'
 import { TemplatesView } from '@/components/TemplatesView'
-import { Button, Card, Input, Label, Select, Switch } from '@/components/ui/primitives'
+import { Badge, Button, Card, Input, Label, Select, Switch } from '@/components/ui/primitives'
 import { cn } from '@/lib/utils'
-import type { PoolConfig, ProtocolType, RotationMode, RoutingMode } from '@/types/api'
+import type { BudgetGuardAction, PoolConfig, ProtocolType, RotationMode, RoutingMode } from '@/types/api'
 
 function splitHostPort(addr: string): { host: string; port: string } {
   const trimmed = (addr || '127.0.0.1:1080').trim()
@@ -22,10 +23,235 @@ function splitHostPort(addr: string): { host: string; port: string } {
   }
 }
 
+function generateClientStrongPassword(): string {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
+  const buf = new Uint8Array(16)
+  crypto.getRandomValues(buf)
+  const parts: string[] = []
+  for (let i = 0; i < 16; i += 4) {
+    let seg = ''
+    for (let j = 0; j < 4; j++) {
+      seg += chars[buf[i + j] % chars.length]
+    }
+    parts.push(seg)
+  }
+  return parts.join('-')
+}
+
+function ConsolePasswordCard() {
+  const { authStatus, updateConsolePassword, pushToast } = usePhantomRelayStore()
+  const { resolvedLanguage } = useI18n()
+  const am = getAuthMessages(resolvedLanguage)
+
+  const [currentPassword, setCurrentPassword] = useState('')
+  const [newPassword, setNewPassword] = useState('')
+  const [confirmPassword, setConfirmPassword] = useState('')
+  const [saving, setSaving] = useState(false)
+  const [localError, setLocalError] = useState('')
+  const [generatedRandom, setGeneratedRandom] = useState('')
+
+  const mode = authStatus?.mode || 'ephemeral'
+  const modeLabel =
+    mode === 'fixed'
+      ? am.modeFixed
+      : mode === 'override'
+        ? am.modeOverride
+        : am.modeEphemeral
+
+  const handleSetFixed = async () => {
+    setLocalError('')
+    setGeneratedRandom('')
+    if (!currentPassword.trim()) {
+      setLocalError(am.emptyCurrentErr)
+      return
+    }
+    if (newPassword.trim().length < 6) {
+      setLocalError(am.tooShortErr)
+      return
+    }
+    if (newPassword !== confirmPassword) {
+      setLocalError(am.mismatchErr)
+      return
+    }
+    setSaving(true)
+    const res = await updateConsolePassword({
+      action: 'set-fixed',
+      current_password: currentPassword,
+      new_password: newPassword.trim(),
+    })
+    setSaving(false)
+    if (res.ok) {
+      setCurrentPassword('')
+      setNewPassword('')
+      setConfirmPassword('')
+    } else if (res.error) {
+      setLocalError(res.error)
+    }
+  }
+
+  const handleSwitchRandom = async () => {
+    setLocalError('')
+    if (!currentPassword.trim()) {
+      setLocalError(am.emptyCurrentErr)
+      return
+    }
+    setSaving(true)
+    const res = await updateConsolePassword({
+      action: 'reset-random',
+      current_password: currentPassword,
+    })
+    setSaving(false)
+    if (res.ok) {
+      setCurrentPassword('')
+      setNewPassword('')
+      setConfirmPassword('')
+      if (res.new_password) {
+        setGeneratedRandom(res.new_password)
+      }
+    } else if (res.error) {
+      setLocalError(res.error)
+    }
+  }
+
+  return (
+    <Card className="border-border/80 bg-card/75 p-4 space-y-3.5 lg:col-span-2">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2 text-xs font-semibold">
+          <KeyRound className="h-3.5 w-3.5 text-amber-500" />
+          {am.settingsTitle}
+        </div>
+        {(mode === 'fixed' || mode === 'override') && (
+          <Badge variant="outline" className="font-mono text-[10px]">
+            {modeLabel}
+          </Badge>
+        )}
+      </div>
+
+      <p className="text-[11px] text-muted-foreground">{am.settingsDesc}</p>
+
+      {mode === 'override' ? (
+        <div className="rounded-lg border border-border/80 bg-background/50 p-3 text-xs text-muted-foreground">
+          {am.overrideLockedNote}
+        </div>
+      ) : (
+        <div className="space-y-3">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+            <div className="space-y-1">
+              <Label>{am.currentPasswordLabel}</Label>
+              <Input
+                type="password"
+                value={currentPassword}
+                onChange={(e) => setCurrentPassword(e.target.value)}
+                autoComplete="current-password"
+                className="font-mono"
+              />
+            </div>
+            <div className="space-y-1">
+              <div className="flex items-center justify-between">
+                <Label>{am.newPasswordLabel}</Label>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const pw = generateClientStrongPassword()
+                    setNewPassword(pw)
+                    setConfirmPassword(pw)
+                    navigator.clipboard.writeText(pw)
+                    pushToast(am.passwordCopiedToast, 'success')
+                  }}
+                  className="inline-flex items-center gap-1 text-[10px] text-primary hover:underline cursor-pointer"
+                >
+                  <Sparkles className="h-3 w-3" />
+                  {am.generateBtn}
+                </button>
+              </div>
+              <Input
+                type="text"
+                value={newPassword}
+                onChange={(e) => setNewPassword(e.target.value)}
+                autoComplete="new-password"
+                className="font-mono"
+              />
+            </div>
+            <div className="space-y-1">
+              <Label>{am.confirmPasswordLabel}</Label>
+              <Input
+                type="text"
+                value={confirmPassword}
+                onChange={(e) => setConfirmPassword(e.target.value)}
+                autoComplete="new-password"
+                className="font-mono"
+              />
+            </div>
+          </div>
+
+          {localError && (
+            <div className="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+              {localError}
+            </div>
+          )}
+
+          {generatedRandom && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3 py-2">
+              <div className="min-w-0">
+                <div className="text-[11px] text-muted-foreground">{am.newRandomBanner}</div>
+                <div className="font-mono text-xs font-semibold text-foreground">{generatedRandom}</div>
+              </div>
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => {
+                  navigator.clipboard.writeText(generatedRandom)
+                  pushToast(am.passwordCopiedToast, 'success')
+                }}
+              >
+                <Copy className="h-3.5 w-3.5" />
+                {am.copyPasswordBtn}
+              </Button>
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center gap-2">
+            <Button size="sm" disabled={saving} onClick={() => void handleSetFixed()}>
+              <Save className="h-3.5 w-3.5" />
+              {saving ? am.savingBtn : am.saveFixedBtn}
+            </Button>
+            {mode === 'fixed' && (
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={saving}
+                onClick={() => void handleSwitchRandom()}
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                {am.switchRandomBtn}
+              </Button>
+            )}
+          </div>
+        </div>
+      )}
+
+      <div className="rounded-lg border border-border/70 bg-background/50 p-3 space-y-1 text-[11px] text-muted-foreground">
+        <div className="flex items-center gap-1.5 font-medium text-foreground">
+          <Terminal className="h-3.5 w-3.5 text-muted-foreground" />
+          <span>{am.recoveryTitle}</span>
+        </div>
+        <p>{am.recoveryDesc}</p>
+        <div className="font-mono text-[10px] text-foreground/90 space-y-0.5 pt-0.5">
+          <div>./bin/phantomrelay --set-ui-password &lt;NewPassword&gt;</div>
+          <div>./bin/phantomrelay --reset-ui-password</div>
+        </div>
+      </div>
+    </Card>
+  )
+}
+
 function PolicySettingsPane() {
-  const { snapshot, updateConfig } = usePhantomRelayStore()
+  const { snapshot, updateConfig, syncSecurityGroups, syncingSG, pushToast } = usePhantomRelayStore()
   const { t } = useI18n()
   const [cfg, setCfg] = useState<PoolConfig | null>(snapshot?.pool_config ?? null)
+  const [extraCidrsText, setExtraCidrsText] = useState(() =>
+    (snapshot?.pool_config?.extra_allowed_cidrs ?? []).join(', '),
+  )
   const [gwHost, setGwHost] = useState(() =>
     splitHostPort(snapshot?.gateway_listen_addr || snapshot?.pool_config?.gateway_listen_addr || '127.0.0.1:1080').host,
   )
@@ -36,6 +262,7 @@ function PolicySettingsPane() {
   useEffect(() => {
     if (snapshot?.pool_config && !cfg) {
       setCfg(snapshot.pool_config)
+      setExtraCidrsText((snapshot.pool_config.extra_allowed_cidrs ?? []).join(', '))
       const parsed = splitHostPort(snapshot.gateway_listen_addr || snapshot.pool_config.gateway_listen_addr)
       setGwHost(parsed.host)
       setGwPort(parsed.port)
@@ -46,9 +273,14 @@ function PolicySettingsPane() {
     if (!cfg) return
     const cleanHost = gwHost.trim() || '127.0.0.1'
     const cleanPort = gwPort.trim() || '1080'
+    const parsedExtras = extraCidrsText
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
     const nextCfg: PoolConfig = {
       ...cfg,
       gateway_listen_addr: `${cleanHost}:${cleanPort}`,
+      extra_allowed_cidrs: parsedExtras,
     }
     setCfg(nextCfg)
     void updateConfig(nextCfg)
@@ -243,6 +475,86 @@ function PolicySettingsPane() {
           </div>
         </Card>
 
+        {/* Multi-Egress Dual-Stack Security Group & Budget Guard */}
+        <Card className="border-border/80 bg-card/75 p-4 space-y-3.5 lg:col-span-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-xs font-semibold">
+              <Shield className="h-3.5 w-3.5 text-primary" />
+              {t.settings.sgDualStackTitle}
+            </div>
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={syncingSG}
+              onClick={() => void syncSecurityGroups()}
+            >
+              <RefreshCw className={cn('h-3.5 w-3.5', syncingSG && 'animate-spin')} />
+              {syncingSG ? t.settings.syncingNowBtn : t.settings.syncNowBtn}
+            </Button>
+          </div>
+
+          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+            <div className="rounded-lg border border-border/70 bg-background/50 px-3 py-2">
+              <div className="text-[11px] text-muted-foreground">{t.settings.egressDirectV4}</div>
+              <div className="mt-0.5 truncate font-mono text-xs font-medium text-foreground">
+                {snapshot?.local_public_ip && snapshot.local_public_ip !== '127.0.0.1'
+                  ? snapshot.local_public_ip
+                  : t.settings.egressNone}
+              </div>
+            </div>
+            <div className="rounded-lg border border-border/70 bg-background/50 px-3 py-2">
+              <div className="text-[11px] text-muted-foreground">{t.settings.egressOverseasV4}</div>
+              <div className="mt-0.5 truncate font-mono text-xs font-medium text-foreground">
+                {snapshot?.local_overseas_ip || t.settings.egressNone}
+              </div>
+            </div>
+            <div className="rounded-lg border border-border/70 bg-background/50 px-3 py-2">
+              <div className="text-[11px] text-muted-foreground">{t.settings.egressDirectV6}</div>
+              <div className="mt-0.5 truncate font-mono text-xs font-medium text-foreground">
+                {snapshot?.local_public_ipv6 || t.settings.egressNone}
+              </div>
+            </div>
+          </div>
+
+          <div className="flex items-center justify-between gap-3 rounded-lg border border-border/80 bg-background/50 p-3">
+            <div>
+              <div className="text-xs font-medium">{t.settings.syncIpv6Title}</div>
+              <div className="mt-0.5 text-[11px] text-muted-foreground">
+                {t.settings.syncIpv6Desc}
+              </div>
+            </div>
+            <Switch
+              checked={Boolean(cfg.sync_ipv6_ingress)}
+              onCheckedChange={(v) => setCfg({ ...cfg, sync_ipv6_ingress: v })}
+            />
+          </div>
+
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div className="space-y-1.5">
+              <Label>{t.settings.extraCidrsLabel}</Label>
+              <Input
+                value={extraCidrsText}
+                onChange={(e) => setExtraCidrsText(e.target.value)}
+                placeholder={t.settings.extraCidrsPlaceholder}
+                className="font-mono"
+              />
+            </div>
+            <div className="space-y-1.5">
+              <Label>{t.settings.budgetGuardLabel}</Label>
+              <Select
+                value={cfg.budget_guard_action || 'warn'}
+                onChange={(e) =>
+                  setCfg({ ...cfg, budget_guard_action: e.target.value as BudgetGuardAction })
+                }
+              >
+                <option value="warn">{t.settings.budgetGuardWarn}</option>
+                <option value="block-scale">{t.settings.budgetGuardBlock}</option>
+                <option value="auto-destroy">{t.settings.budgetGuardDestroy}</option>
+              </Select>
+            </div>
+          </div>
+        </Card>
+
         {/* Adaptive Hybrid Scheduled Rotation */}
         <Card className="border-border/80 bg-card/75 p-4 space-y-3.5 lg:col-span-2">
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -352,6 +664,31 @@ function PolicySettingsPane() {
             </div>
           </div>
 
+          {gwHost === '0.0.0.0' && (() => {
+            const port = gwPort.trim() || '1080'
+            const dockerUrl = cfg.gateway_auth_enabled
+              ? `http://rr:${cfg.gateway_token}@host.docker.internal:${port}`
+              : `http://host.docker.internal:${port}`
+            return (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-sky-500/30 bg-sky-500/5 px-3 py-2">
+                <div className="min-w-0">
+                  <div className="text-[11px] text-muted-foreground">{t.settings.dockerProxyHint}</div>
+                  <div className="truncate font-mono text-xs text-foreground">{dockerUrl}</div>
+                </div>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => {
+                    navigator.clipboard.writeText(dockerUrl)
+                    pushToast(t.settings.dockerProxyCopied, 'success')
+                  }}
+                >
+                  <Copy className="h-3.5 w-3.5" />
+                </Button>
+              </div>
+            )
+          })()}
+
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
             <div className="flex items-center justify-between rounded-lg border border-border/80 bg-background/50 p-2.5">
               <span className="text-xs font-medium">{t.settings.authEnable}</span>
@@ -378,6 +715,8 @@ function PolicySettingsPane() {
             </div>
           </div>
         </Card>
+
+        <ConsolePasswordCard />
       </div>
     </div>
   )

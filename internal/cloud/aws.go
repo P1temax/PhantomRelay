@@ -28,13 +28,15 @@ import (
 //   - Zero-config Ubuntu 22.04 Canonical AMI resolution, default VPC/Subnet & auto SecurityGroup
 //   - Spot & On-Demand provisioning, <5s VPC EIP hot-swap, Tag-based orphan reaping, and /32 SG sync
 type AWSProvider struct {
-	httpClient  *http.Client
-	endpointGen func(service, region string) string // optional test hook for mock servers
+	httpClient      *http.Client
+	ipv4ProbeClient *http.Client
+	endpointGen     func(service, region string) string // optional test hook for mock servers
 }
 
 func NewAWSProvider() *AWSProvider {
 	return &AWSProvider{
-		httpClient: &http.Client{Timeout: 25 * time.Second},
+		httpClient:      &http.Client{Timeout: 25 * time.Second},
+		ipv4ProbeClient: NewFamilyHTTPClient("tcp4", 3*time.Second),
 	}
 }
 
@@ -353,15 +355,16 @@ func (p *AWSProvider) CreateInstance(ctx context.Context, req ProvisionRequest) 
 		subnetID = p.findDefaultSubnet(ctx, req.Account, region, vpcID)
 	}
 
+	desiredCIDRs := p.enrichCIDRsForRegion(ctx, region, req.EffectiveCIDRs())
 	sgID := strings.TrimSpace(req.Account.SecurityGroupID)
 	if sgID == "" {
-		autoSG, sgErr := p.ensureSecurityGroup(ctx, req.Account, region, vpcID, req.LocalPublicIP)
+		autoSG, sgErr := p.ensureSecurityGroup(ctx, req.Account, region, vpcID, desiredCIDRs)
 		if sgErr != nil {
 			return nil, fmt.Errorf("aws ensureSecurityGroup (%s): %w", region, sgErr)
 		}
 		sgID = autoSG
-	} else if req.LocalPublicIP != "" {
-		_ = p.SyncSecurityGroup(ctx, req.Account, region, "", req.LocalPublicIP)
+	} else if len(desiredCIDRs) > 0 {
+		_ = p.SyncSecurityGroupCIDRs(ctx, req.Account, region, desiredCIDRs)
 	}
 
 	// 3. Build RunInstances request
@@ -423,6 +426,9 @@ func (p *AWSProvider) CreateInstance(ctx context.Context, req ProvisionRequest) 
 	if ip == "" {
 		ip, err = p.waitPublicIP(ctx, req.Account, region, instanceID)
 		if err != nil {
+			rbCtx, rbCancel := context.WithTimeout(context.Background(), 45*time.Second)
+			_ = p.DestroyInstance(rbCtx, req.Account, region, instanceID, "")
+			rbCancel()
 			return nil, err
 		}
 	}
@@ -592,30 +598,31 @@ func (p *AWSProvider) RenewLease(ctx context.Context, acc model.CloudAccount, re
 	}, nil)
 }
 
-func (p *AWSProvider) SyncSecurityGroup(ctx context.Context, acc model.CloudAccount, region, oldIP, newIP string) error {
-	if newIP == "" {
-		return nil
-	}
+// SyncSecurityGroupCIDRs declaratively aligns PhantomRelay-managed ingress rules (IPv4 + IPv6)
+// in the configured or auto-managed AWS SecurityGroup, pruning stale managed rules only.
+func (p *AWSProvider) SyncSecurityGroupCIDRs(ctx context.Context, acc model.CloudAccount, region string, desiredCIDRs []string) error {
 	if region == "" {
 		region = firstRegionOrDefault(acc.Regions, "ap-northeast-1")
+	}
+	enriched := p.enrichCIDRsForRegion(ctx, region, desiredCIDRs)
+	if len(enriched) == 0 {
+		return nil
 	}
 	sgID := strings.TrimSpace(acc.SecurityGroupID)
 	if sgID == "" {
 		vpcID := p.findDefaultVPC(ctx, acc, region)
-		_, err := p.ensureSecurityGroup(ctx, acc, region, vpcID, newIP)
+		_, err := p.ensureSecurityGroup(ctx, acc, region, vpcID, enriched)
 		return err
 	}
-	if err := p.authorizeIngressCIDR(ctx, acc, region, sgID, newIP+"/32"); err != nil {
-		return err
+	return p.syncSecurityGroupRules(ctx, acc, region, sgID, enriched)
+}
+
+func (p *AWSProvider) SyncSecurityGroup(ctx context.Context, acc model.CloudAccount, region, oldIP, newIP string) error {
+	newCIDR, _, ok := NormalizeIngressCIDR(newIP)
+	if !ok {
+		return nil
 	}
-	if oldIP != "" && oldIP != newIP {
-		_ = p.callQuery(ctx, "ec2", region, "2016-11-15", "RevokeSecurityGroupIngress", acc, map[string]string{
-			"GroupId":                    sgID,
-			"IpPermissions.1.IpProtocol": "-1",
-			"IpPermissions.1.IpRanges.1.CidrIp": oldIP + "/32",
-		}, nil)
-	}
-	return nil
+	return p.SyncSecurityGroupCIDRs(ctx, acc, region, []string{newCIDR})
 }
 
 func (p *AWSProvider) ListManagedInstances(ctx context.Context, acc model.CloudAccount) ([]ManagedInstance, error) {
@@ -793,11 +800,21 @@ func (p *AWSProvider) findDefaultSubnet(ctx context.Context, acc model.CloudAcco
 	return resp.Subnets[0].SubnetID
 }
 
-func (p *AWSProvider) ensureSecurityGroup(ctx context.Context, acc model.CloudAccount, region, vpcID, localPublicIP string) (string, error) {
-	const sgName = "phantomrelay-auto-sg"
+func (p *AWSProvider) enrichCIDRsForRegion(ctx context.Context, region string, baseCIDRs []string) []string {
+	extras := make([]string, 0, len(baseCIDRs)+1)
+	extras = append(extras, baseCIDRs...)
+	if !strings.HasPrefix(region, "cn-") && p.endpointGen == nil {
+		if intlIP := p.detectOverseasEgressIP(ctx); intlIP != "" {
+			extras = append(extras, intlIP)
+		}
+	}
+	return BuildDesiredCIDRs("", "", "", false, extras)
+}
+
+func (p *AWSProvider) ensureSecurityGroup(ctx context.Context, acc model.CloudAccount, region, vpcID string, desiredCIDRs []string) (string, error) {
 	params := map[string]string{
 		"Filter.1.Name":    "group-name",
-		"Filter.1.Value.1": sgName,
+		"Filter.1.Value.1": ManagedSGName,
 	}
 	if vpcID != "" {
 		params["Filter.2.Name"] = "vpc-id"
@@ -815,8 +832,8 @@ func (p *AWSProvider) ensureSecurityGroup(ctx context.Context, acc model.CloudAc
 
 	if sgID == "" {
 		createParams := map[string]string{
-			"GroupName":        sgName,
-			"GroupDescription": "Auto-managed by PhantomRelay (locks ingress to local /32)",
+			"GroupName":        ManagedSGName,
+			"GroupDescription": "Auto-managed by PhantomRelay (locks ingress to local gateway CIDRs)",
 		}
 		if vpcID != "" {
 			createParams["VpcId"] = vpcID
@@ -833,58 +850,172 @@ func (p *AWSProvider) ensureSecurityGroup(ctx context.Context, acc model.CloudAc
 		return "", fmt.Errorf("failed to resolve aws security group")
 	}
 
-	// Build whitelist CIDRs: local direct IP/32 (+ overseas proxy egress IP/32 if user runs split-tunnel Clash/VPN)
-	cidrs := []string{}
-	if localPublicIP != "" && localPublicIP != "127.0.0.1" {
-		cidrs = append(cidrs, localPublicIP+"/32")
-	}
-	if !strings.HasPrefix(region, "cn-") && p.endpointGen == nil {
-		if intlIP := p.detectOverseasEgressIP(ctx); intlIP != "" && intlIP != localPublicIP {
-			cidrs = append(cidrs, intlIP+"/32")
-		}
-	}
+	cidrs := desiredCIDRs
 	if len(cidrs) == 0 {
-		cidrs = append(cidrs, "0.0.0.0/0")
+		cidrs = []string{"0.0.0.0/0"}
 	}
-
-	for _, cidr := range cidrs {
-		if err := p.authorizeIngressCIDR(ctx, acc, region, sgID, cidr); err != nil {
-			return "", err
-		}
+	if err := p.syncSecurityGroupRules(ctx, acc, region, sgID, cidrs); err != nil {
+		return "", err
 	}
 	return sgID, nil
 }
 
-func (p *AWSProvider) authorizeIngressCIDR(ctx context.Context, acc model.CloudAccount, region, sgID, cidr string) error {
-	err := p.callQuery(ctx, "ec2", region, "2016-11-15", "AuthorizeSecurityGroupIngress", acc, map[string]string{
-		"GroupId":                                sgID,
-		"IpPermissions.1.IpProtocol":             "-1",
-		"IpPermissions.1.IpRanges.1.CidrIp":      cidr,
-		"IpPermissions.1.IpRanges.1.Description": "phantomrelay-local-gateway",
-	}, nil)
+func (p *AWSProvider) syncSecurityGroupRules(ctx context.Context, acc model.CloudAccount, region, sgID string, desiredCIDRs []string) error {
+	v4List, v6List := SplitCIDRsByFamily(desiredCIDRs)
+	if len(v4List) == 0 && len(v6List) == 0 {
+		return nil
+	}
+	desiredV4 := make(map[string]struct{}, len(v4List))
+	for _, c := range v4List {
+		desiredV4[c] = struct{}{}
+	}
+	desiredV6 := make(map[string]struct{}, len(v6List))
+	for _, c := range v6List {
+		desiredV6[c] = struct{}{}
+	}
+
+	existingManagedV4 := make(map[string]struct{})
+	existingManagedV6 := make(map[string]struct{})
+	existingAnyV4 := make(map[string]struct{})
+	existingAnyV6 := make(map[string]struct{})
+	var descResp struct {
+		Groups []struct {
+			GroupID       string `xml:"groupId"`
+			IPPermissions []struct {
+				IPProtocol string `xml:"ipProtocol"`
+				IPRanges   []struct {
+					CidrIP      string `xml:"cidrIp"`
+					Description string `xml:"description"`
+				} `xml:"ipRanges>item"`
+				IPv6Ranges []struct {
+					CidrIPv6    string `xml:"cidrIpv6"`
+					Description string `xml:"description"`
+				} `xml:"ipv6Ranges>item"`
+			} `xml:"ipPermissions>item"`
+		} `xml:"securityGroupInfo>item"`
+	}
+	describedOK := false
+	if err := p.callQuery(ctx, "ec2", region, "2016-11-15", "DescribeSecurityGroups", acc, map[string]string{
+		"GroupId.1": sgID,
+	}, &descResp); err == nil && len(descResp.Groups) > 0 {
+		describedOK = true
+		for _, perm := range descResp.Groups[0].IPPermissions {
+			if perm.IPProtocol != "-1" {
+				continue
+			}
+			for _, r := range perm.IPRanges {
+				if c, isV6, ok := NormalizeIngressCIDR(r.CidrIP); ok && !isV6 {
+					existingAnyV4[c] = struct{}{}
+					if r.Description == ManagedSGDescription {
+						existingManagedV4[c] = struct{}{}
+					}
+				}
+			}
+			for _, r := range perm.IPv6Ranges {
+				if c, isV6, ok := NormalizeIngressCIDR(r.CidrIPv6); ok && isV6 {
+					existingAnyV6[c] = struct{}{}
+					if r.Description == ManagedSGDescription {
+						existingManagedV6[c] = struct{}{}
+					}
+				}
+			}
+		}
+	}
+
+	// 1. Authorize missing rules first (zero-downtime during IP switch)
+	for _, c := range v4List {
+		if _, exists := existingAnyV4[c]; !exists {
+			if err := p.authorizeIngressCIDR(ctx, acc, region, sgID, c, false); err != nil {
+				return err
+			}
+		}
+	}
+	for _, c := range v6List {
+		if _, exists := existingAnyV6[c]; !exists {
+			if err := p.authorizeIngressCIDR(ctx, acc, region, sgID, c, true); err != nil {
+				return err
+			}
+		}
+	}
+
+	// 2. Revoke stale PhantomRelay-managed rules only (never touch user-owned rules)
+	if describedOK {
+		for c := range existingManagedV4 {
+			if _, want := desiredV4[c]; !want {
+				_ = p.revokeIngressCIDR(ctx, acc, region, sgID, c, false)
+			}
+		}
+		for c := range existingManagedV6 {
+			if _, want := desiredV6[c]; !want {
+				_ = p.revokeIngressCIDR(ctx, acc, region, sgID, c, true)
+			}
+		}
+	}
+	return nil
+}
+
+func (p *AWSProvider) authorizeIngressCIDR(ctx context.Context, acc model.CloudAccount, region, sgID, cidr string, isV6 bool) error {
+	params := map[string]string{
+		"GroupId":                    sgID,
+		"IpPermissions.1.IpProtocol": "-1",
+	}
+	if isV6 {
+		params["IpPermissions.1.Ipv6Ranges.1.CidrIpv6"] = cidr
+		params["IpPermissions.1.Ipv6Ranges.1.Description"] = ManagedSGDescription
+	} else {
+		params["IpPermissions.1.IpRanges.1.CidrIp"] = cidr
+		params["IpPermissions.1.IpRanges.1.Description"] = ManagedSGDescription
+	}
+	err := p.callQuery(ctx, "ec2", region, "2016-11-15", "AuthorizeSecurityGroupIngress", acc, params, nil)
 	if err != nil && strings.Contains(err.Error(), "InvalidPermission.Duplicate") {
 		return nil
 	}
 	return err
 }
 
+func (p *AWSProvider) revokeIngressCIDR(ctx context.Context, acc model.CloudAccount, region, sgID, cidr string, isV6 bool) error {
+	params := map[string]string{
+		"GroupId":                    sgID,
+		"IpPermissions.1.IpProtocol": "-1",
+	}
+	if isV6 {
+		params["IpPermissions.1.Ipv6Ranges.1.CidrIpv6"] = cidr
+	} else {
+		params["IpPermissions.1.IpRanges.1.CidrIp"] = cidr
+	}
+	return p.callQuery(ctx, "ec2", region, "2016-11-15", "RevokeSecurityGroupIngress", acc, params, nil)
+}
+
 func (p *AWSProvider) detectOverseasEgressIP(ctx context.Context) string {
-	dCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
-	defer cancel()
-	req, err := http.NewRequestWithContext(dCtx, http.MethodGet, "https://api.ip.sb/ip", nil)
-	if err != nil {
-		return ""
+	client := p.ipv4ProbeClient
+	if client == nil {
+		client = NewFamilyHTTPClient("tcp4", 2500*time.Millisecond)
 	}
-	req.Header.Set("User-Agent", "curl/8.0")
-	resp, err := p.httpClient.Do(req)
-	if err != nil {
-		return ""
+	endpoints := []string{
+		"https://api-ipv4.ip.sb/ip",
+		"https://api4.ipify.org",
+		"https://ipv4.icanhazip.com",
 	}
-	defer resp.Body.Close()
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64))
-	candidate := strings.TrimSpace(string(raw))
-	if ip := net.ParseIP(candidate); ip != nil && ip.To4() != nil {
-		return candidate
+	for _, ep := range endpoints {
+		dCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+		req, err := http.NewRequestWithContext(dCtx, http.MethodGet, ep, nil)
+		if err != nil {
+			cancel()
+			continue
+		}
+		req.Header.Set("User-Agent", "curl/8.0")
+		resp, err := client.Do(req)
+		if err != nil {
+			cancel()
+			continue
+		}
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64))
+		_ = resp.Body.Close()
+		cancel()
+		candidate := strings.TrimSpace(string(raw))
+		if ip := net.ParseIP(candidate); IsPublicIP(ip) && ip.To4() != nil {
+			return ip.To4().String()
+		}
 	}
 	return ""
 }

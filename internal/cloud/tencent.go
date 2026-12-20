@@ -372,16 +372,17 @@ func (p *TencentProvider) CreateInstance(ctx context.Context, req ProvisionReque
 	}
 
 	// 4. Ensure a SecurityGroup exists (auto-create/reuse `phantomrelay-auto-sg` if user left SecurityGroupID blank)
-	// and allow local public IP /32 (plus full egress) so sing-box high ports are never blocked by default SG.
+	// and declaratively sync desired ingress CIDRs (IPv4 + optional IPv6) plus full egress.
+	desiredCIDRs := req.EffectiveCIDRs()
 	sgID := strings.TrimSpace(req.Account.SecurityGroupID)
 	if sgID == "" {
-		autoSG, sgErr := p.ensureSecurityGroup(ctx, req.Account, region, req.LocalPublicIP)
+		autoSG, sgErr := p.ensureSecurityGroup(ctx, req.Account, region, desiredCIDRs)
 		if sgErr != nil {
 			return nil, fmt.Errorf("tencent ensureSecurityGroup (%s): %w", region, sgErr)
 		}
 		sgID = autoSG
-	} else if req.LocalPublicIP != "" {
-		_ = p.SyncSecurityGroup(ctx, req.Account, region, "", req.LocalPublicIP)
+	} else if len(desiredCIDRs) > 0 {
+		_ = p.SyncSecurityGroupCIDRs(ctx, req.Account, region, desiredCIDRs)
 	}
 
 	payload := map[string]any{
@@ -461,6 +462,9 @@ func (p *TencentProvider) CreateInstance(ctx context.Context, req ProvisionReque
 
 	ip, err := p.waitPublicIP(ctx, req.Account, region, instanceID)
 	if err != nil {
+		rbCtx, rbCancel := context.WithTimeout(context.Background(), 45*time.Second)
+		_ = p.DestroyInstance(rbCtx, req.Account, region, instanceID, "")
+		rbCancel()
 		return nil, err
 	}
 
@@ -972,12 +976,32 @@ func (p *TencentProvider) ReapOrphanEIPs(ctx context.Context, acc model.CloudAcc
 }
 
 func (p *TencentProvider) RenewLease(ctx context.Context, acc model.CloudAccount, region, instanceID string, newReleaseAt time.Time) error {
-	// Tencent uses Reaper + Tag expire-at for post-paid lease governance
-	return nil
+	if instanceID == "" {
+		return nil
+	}
+	if region == "" && len(acc.Regions) > 0 {
+		region = acc.Regions[0]
+	}
+	if region == "" {
+		region = "ap-shanghai"
+	}
+	// Best-effort update cloud `expire-at` tag via Tencent Tag API so Reaper & cross-restart audits
+	// observe the extended lease. If CAM sub-account lacks tag:ModifyResourceTags, fall back cleanly
+	// without failing lease renewal (local Reaper also honors tracked AutoReleaseAt).
+	resourceQCS := fmt.Sprintf("qcs::cvm:%s:uin/:instance/%s", region, instanceID)
+	err := p.callTC3(ctx, "tag", "tag.tencentcloudapi.com", "2018-08-13", "ModifyResourceTags", "", acc, map[string]any{
+		"Resource": resourceQCS,
+		"ReplaceTags": []map[string]string{
+			{"TagKey": "expire-at", "TagValue": strconv.FormatInt(newReleaseAt.Unix(), 10)},
+		},
+	}, nil)
+	if err != nil && (strings.Contains(err.Error(), "UnauthorizedOperation") || strings.Contains(err.Error(), "AuthFailure")) {
+		return nil
+	}
+	return err
 }
 
-func (p *TencentProvider) ensureSecurityGroup(ctx context.Context, acc model.CloudAccount, region, localPublicIP string) (string, error) {
-	const sgName = "phantomrelay-auto-sg"
+func (p *TencentProvider) ensureSecurityGroup(ctx context.Context, acc model.CloudAccount, region string, desiredCIDRs []string) (string, error) {
 	var descResp struct {
 		Response struct {
 			SecurityGroupSet []struct {
@@ -989,11 +1013,11 @@ func (p *TencentProvider) ensureSecurityGroup(ctx context.Context, acc model.Clo
 	sgID := ""
 	if err := p.callTC3(ctx, "vpc", "vpc.tencentcloudapi.com", "2017-03-12", "DescribeSecurityGroups", region, acc, map[string]any{
 		"Filters": []map[string]any{
-			{"Name": "security-group-name", "Values": []string{sgName}},
+			{"Name": "security-group-name", "Values": []string{ManagedSGName}},
 		},
 	}, &descResp); err == nil {
 		for _, sg := range descResp.Response.SecurityGroupSet {
-			if sg.SecurityGroupName == sgName {
+			if sg.SecurityGroupName == ManagedSGName {
 				sgID = sg.SecurityGroupId
 				break
 			}
@@ -1009,8 +1033,8 @@ func (p *TencentProvider) ensureSecurityGroup(ctx context.Context, acc model.Clo
 			} `json:"Response"`
 		}
 		if err := p.callTC3(ctx, "vpc", "vpc.tencentcloudapi.com", "2017-03-12", "CreateSecurityGroup", region, acc, map[string]any{
-			"GroupName":        sgName,
-			"GroupDescription": "Auto-managed by PhantomRelay (locks ingress to local /32 + full egress)",
+			"GroupName":        ManagedSGName,
+			"GroupDescription": "Auto-managed by PhantomRelay (locks ingress to local gateway CIDRs + full egress)",
 		}, &createResp); err != nil {
 			return "", err
 		}
@@ -1020,119 +1044,226 @@ func (p *TencentProvider) ensureSecurityGroup(ctx context.Context, acc model.Clo
 		return "", fmt.Errorf("failed to resolve tencent security group")
 	}
 
-	ingressCIDR := "0.0.0.0/0"
-	if localPublicIP != "" && localPublicIP != "127.0.0.1" {
-		ingressCIDR = localPublicIP + "/32"
+	if len(desiredCIDRs) == 0 {
+		desiredCIDRs = []string{"0.0.0.0/0"}
+	}
+	if err := p.syncSecurityGroupPolicies(ctx, acc, region, sgID, desiredCIDRs, true); err != nil {
+		return "", err
+	}
+	return sgID, nil
+}
+
+func (p *TencentProvider) syncSecurityGroupPolicies(ctx context.Context, acc model.CloudAccount, region, sgID string, desiredCIDRs []string, ensureEgress bool) error {
+	v4List, v6List := SplitCIDRsByFamily(desiredCIDRs)
+	if len(v4List) == 0 && len(v6List) == 0 {
+		return nil
+	}
+	desiredV4 := make(map[string]struct{}, len(v4List))
+	for _, c := range v4List {
+		desiredV4[c] = struct{}{}
+	}
+	desiredV6 := make(map[string]struct{}, len(v6List))
+	for _, c := range v6List {
+		desiredV6[c] = struct{}{}
 	}
 
-	// Inspect existing policies first so adding rules is 100% idempotent
-	hasEgress := false
-	hasIngress := false
+	hasEgressV4 := false
+	hasEgressV6 := false
+	existingManagedV4 := make(map[string]struct{})
+	existingManagedV6 := make(map[string]struct{})
+	existingAnyV4 := make(map[string]struct{})
+	existingAnyV6 := make(map[string]struct{})
+
 	var polResp struct {
 		Response struct {
 			SecurityGroupPolicySet struct {
 				Egress []struct {
-					Protocol  string `json:"Protocol"`
-					Port      string `json:"Port"`
-					CidrBlock string `json:"CidrBlock"`
-					Action    string `json:"Action"`
+					Protocol      string `json:"Protocol"`
+					Port          string `json:"Port"`
+					CidrBlock     string `json:"CidrBlock"`
+					Ipv6CidrBlock string `json:"Ipv6CidrBlock"`
+					Action        string `json:"Action"`
 				} `json:"Egress"`
 				Ingress []struct {
-					Protocol  string `json:"Protocol"`
-					Port      string `json:"Port"`
-					CidrBlock string `json:"CidrBlock"`
-					Action    string `json:"Action"`
+					Protocol          string `json:"Protocol"`
+					Port              string `json:"Port"`
+					CidrBlock         string `json:"CidrBlock"`
+					Ipv6CidrBlock     string `json:"Ipv6CidrBlock"`
+					Action            string `json:"Action"`
+					PolicyDescription string `json:"PolicyDescription"`
 				} `json:"Ingress"`
 			} `json:"SecurityGroupPolicySet"`
 		} `json:"Response"`
 	}
+	describedOK := false
 	if err := p.callTC3(ctx, "vpc", "vpc.tencentcloudapi.com", "2017-03-12", "DescribeSecurityGroupPolicies", region, acc, map[string]any{
 		"SecurityGroupId": sgID,
 	}, &polResp); err == nil {
+		describedOK = true
 		for _, r := range polResp.Response.SecurityGroupPolicySet.Egress {
-			if strings.EqualFold(r.Action, "ACCEPT") && r.CidrBlock == "0.0.0.0/0" && strings.EqualFold(r.Protocol, "ALL") {
-				hasEgress = true
-				break
+			if strings.EqualFold(r.Action, "ACCEPT") && strings.EqualFold(r.Protocol, "ALL") {
+				if r.CidrBlock == "0.0.0.0/0" {
+					hasEgressV4 = true
+				}
+				if r.Ipv6CidrBlock == "::/0" {
+					hasEgressV6 = true
+				}
 			}
 		}
 		for _, r := range polResp.Response.SecurityGroupPolicySet.Ingress {
-			if strings.EqualFold(r.Action, "ACCEPT") && (r.CidrBlock == ingressCIDR || r.CidrBlock == "0.0.0.0/0") && strings.EqualFold(r.Protocol, "ALL") {
-				hasIngress = true
-				break
+			if !strings.EqualFold(r.Action, "ACCEPT") || !strings.EqualFold(r.Protocol, "ALL") {
+				continue
+			}
+			if c, isV6, ok := NormalizeIngressCIDR(r.CidrBlock); ok && !isV6 {
+				existingAnyV4[c] = struct{}{}
+				if r.PolicyDescription == ManagedSGDescription {
+					existingManagedV4[c] = struct{}{}
+				}
+			}
+			if c, isV6, ok := NormalizeIngressCIDR(r.Ipv6CidrBlock); ok && isV6 {
+				existingAnyV6[c] = struct{}{}
+				if r.PolicyDescription == ManagedSGDescription {
+					existingManagedV6[c] = struct{}{}
+				}
 			}
 		}
 	}
 
 	// Tencent Cloud CreateSecurityGroupPolicies forbids passing Ingress and Egress in the same request.
-	if !hasEgress {
-		if err := p.callTC3(ctx, "vpc", "vpc.tencentcloudapi.com", "2017-03-12", "CreateSecurityGroupPolicies", region, acc, map[string]any{
-			"SecurityGroupId": sgID,
-			"SecurityGroupPolicySet": map[string]any{
-				"Egress": []map[string]any{
-					{
-						"PolicyIndex":       0,
-						"Protocol":          "ALL",
-						"Port":              "ALL",
-						"CidrBlock":         "0.0.0.0/0",
-						"Action":            "ACCEPT",
-						"PolicyDescription": "phantomrelay-egress-all",
-					},
+	if ensureEgress {
+		var egressToAdd []map[string]any
+		if !hasEgressV4 {
+			egressToAdd = append(egressToAdd, map[string]any{
+				"PolicyIndex":       0,
+				"Protocol":          "ALL",
+				"Port":              "ALL",
+				"CidrBlock":         "0.0.0.0/0",
+				"Action":            "ACCEPT",
+				"PolicyDescription": "phantomrelay-egress-all",
+			})
+		}
+		if len(v6List) > 0 && !hasEgressV6 {
+			egressToAdd = append(egressToAdd, map[string]any{
+				"PolicyIndex":       0,
+				"Protocol":          "ALL",
+				"Port":              "ALL",
+				"Ipv6CidrBlock":     "::/0",
+				"Action":            "ACCEPT",
+				"PolicyDescription": "phantomrelay-egress-all-v6",
+			})
+		}
+		if len(egressToAdd) > 0 {
+			if err := p.callTC3(ctx, "vpc", "vpc.tencentcloudapi.com", "2017-03-12", "CreateSecurityGroupPolicies", region, acc, map[string]any{
+				"SecurityGroupId": sgID,
+				"SecurityGroupPolicySet": map[string]any{
+					"Egress": egressToAdd,
 				},
-			},
-		}, nil); err != nil && !strings.Contains(strings.ToLower(err.Error()), "duplicate") && !strings.Contains(err.Error(), "already exists") {
-			return "", fmt.Errorf("tencent sg egress rule (%s): %w", sgID, err)
+			}, nil); err != nil && !strings.Contains(strings.ToLower(err.Error()), "duplicate") && !strings.Contains(err.Error(), "already exists") {
+				return fmt.Errorf("tencent sg egress rule (%s): %w", sgID, err)
+			}
 		}
 	}
 
-	if !hasIngress {
+	// 1. Add missing ingress rules first (zero-downtime during IP switch)
+	var ingressToAdd []map[string]any
+	for _, c := range v4List {
+		if _, exists := existingAnyV4[c]; !exists {
+			ingressToAdd = append(ingressToAdd, map[string]any{
+				"PolicyIndex":       0,
+				"Protocol":          "ALL",
+				"Port":              "ALL",
+				"CidrBlock":         c,
+				"Action":            "ACCEPT",
+				"PolicyDescription": ManagedSGDescription,
+			})
+		}
+	}
+	for _, c := range v6List {
+		if _, exists := existingAnyV6[c]; !exists {
+			ingressToAdd = append(ingressToAdd, map[string]any{
+				"PolicyIndex":       0,
+				"Protocol":          "ALL",
+				"Port":              "ALL",
+				"Ipv6CidrBlock":     c,
+				"Action":            "ACCEPT",
+				"PolicyDescription": ManagedSGDescription,
+			})
+		}
+	}
+	if len(ingressToAdd) > 0 {
 		if err := p.callTC3(ctx, "vpc", "vpc.tencentcloudapi.com", "2017-03-12", "CreateSecurityGroupPolicies", region, acc, map[string]any{
 			"SecurityGroupId": sgID,
 			"SecurityGroupPolicySet": map[string]any{
-				"Ingress": []map[string]any{
-					{
-						"PolicyIndex":       0,
-						"Protocol":          "ALL",
-						"Port":              "ALL",
-						"CidrBlock":         ingressCIDR,
-						"Action":            "ACCEPT",
-						"PolicyDescription": "phantomrelay-local-gateway",
-					},
-				},
+				"Ingress": ingressToAdd,
 			},
 		}, nil); err != nil && !strings.Contains(strings.ToLower(err.Error()), "duplicate") && !strings.Contains(err.Error(), "already exists") {
-			return "", fmt.Errorf("tencent sg ingress rule (%s): %w", sgID, err)
+			return fmt.Errorf("tencent sg ingress rule (%s): %w", sgID, err)
 		}
 	}
-	return sgID, nil
+
+	// 2. Delete stale PhantomRelay-managed ingress rules only (never touch user-owned rules)
+	if describedOK {
+		var ingressToDel []map[string]any
+		for c := range existingManagedV4 {
+			if _, want := desiredV4[c]; !want {
+				ingressToDel = append(ingressToDel, map[string]any{
+					"Protocol":          "ALL",
+					"Port":              "ALL",
+					"CidrBlock":         c,
+					"Action":            "ACCEPT",
+					"PolicyDescription": ManagedSGDescription,
+				})
+			}
+		}
+		for c := range existingManagedV6 {
+			if _, want := desiredV6[c]; !want {
+				ingressToDel = append(ingressToDel, map[string]any{
+					"Protocol":          "ALL",
+					"Port":              "ALL",
+					"Ipv6CidrBlock":     c,
+					"Action":            "ACCEPT",
+					"PolicyDescription": ManagedSGDescription,
+				})
+			}
+		}
+		if len(ingressToDel) > 0 {
+			_ = p.callTC3(ctx, "vpc", "vpc.tencentcloudapi.com", "2017-03-12", "DeleteSecurityGroupPolicies", region, acc, map[string]any{
+				"SecurityGroupId": sgID,
+				"SecurityGroupPolicySet": map[string]any{
+					"Ingress": ingressToDel,
+				},
+			}, nil)
+		}
+	}
+	return nil
+}
+
+// SyncSecurityGroupCIDRs declaratively aligns PhantomRelay-managed ingress rules (IPv4 + IPv6)
+// in the configured or auto-managed Tencent SecurityGroup, cleaning up stale managed rules.
+func (p *TencentProvider) SyncSecurityGroupCIDRs(ctx context.Context, acc model.CloudAccount, region string, desiredCIDRs []string) error {
+	if len(desiredCIDRs) == 0 {
+		return nil
+	}
+	if region == "" && len(acc.Regions) > 0 {
+		region = acc.Regions[0]
+	}
+	if region == "" {
+		region = "ap-shanghai"
+	}
+	sgID := strings.TrimSpace(acc.SecurityGroupID)
+	if sgID == "" {
+		_, err := p.ensureSecurityGroup(ctx, acc, region, desiredCIDRs)
+		return err
+	}
+	return p.syncSecurityGroupPolicies(ctx, acc, region, sgID, desiredCIDRs, false)
 }
 
 func (p *TencentProvider) SyncSecurityGroup(ctx context.Context, acc model.CloudAccount, region, oldIP, newIP string) error {
-	if newIP == "" {
+	newCIDR, _, ok := NormalizeIngressCIDR(newIP)
+	if !ok {
 		return nil
 	}
-	if strings.TrimSpace(acc.SecurityGroupID) == "" {
-		_, err := p.ensureSecurityGroup(ctx, acc, region, newIP)
-		return err
-	}
-	err := p.callTC3(ctx, "vpc", "vpc.tencentcloudapi.com", "2017-03-12", "CreateSecurityGroupPolicies", region, acc, map[string]any{
-		"SecurityGroupId": acc.SecurityGroupID,
-		"SecurityGroupPolicySet": map[string]any{
-			"Ingress": []map[string]any{
-				{
-					"PolicyIndex":       0,
-					"Protocol":          "ALL",
-					"Port":              "ALL",
-					"CidrBlock":         newIP + "/32",
-					"Action":            "ACCEPT",
-					"PolicyDescription": "phantomrelay-local-gateway",
-				},
-			},
-		},
-	}, nil)
-	if err != nil && (strings.Contains(strings.ToLower(err.Error()), "duplicate") || strings.Contains(err.Error(), "already exists")) {
-		return nil
-	}
-	return err
+	return p.SyncSecurityGroupCIDRs(ctx, acc, region, []string{newCIDR})
 }
 
 func (p *TencentProvider) ListManagedInstances(ctx context.Context, acc model.CloudAccount) ([]ManagedInstance, error) {

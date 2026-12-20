@@ -39,6 +39,14 @@ func (r *Reaper) Start(ctx context.Context) {
 }
 
 func (r *Reaper) SweepOnce(ctx context.Context) (int, error) {
+	return r.SweepOnceWithOptions(ctx, false)
+}
+
+// SweepOnceWithOptions audits cloud accounts by Tag (managed-by=phantomrelay) and reaps
+// orphaned/expired instances and idle EIPs. When includeDisabled is true (manual audit /
+// emergency teardown), disabled real cloud accounts with credentials are also audited so
+// temporarily disabled accounts never hide forgotten billing resources.
+func (r *Reaper) SweepOnceWithOptions(ctx context.Context, includeDisabled bool) (int, error) {
 	accounts, err := r.store.ListAccounts(true)
 	if err != nil {
 		return 0, err
@@ -58,7 +66,9 @@ func (r *Reaper) SweepOnce(ctx context.Context) (int, error) {
 	now := time.Now()
 	for _, acc := range accounts {
 		if !acc.Enabled {
-			continue
+			if !includeDisabled || acc.Provider == model.ProviderLocalSim || acc.AccessKeyID == "" {
+				continue
+			}
 		}
 		prov, err := r.providers.Get(acc.Provider)
 		if err != nil {
@@ -75,9 +85,15 @@ func (r *Reaper) SweepOnce(ctx context.Context) (int, error) {
 				continue
 			}
 			knownNode, tracked := knownInstances[inst.InstanceID]
-			expired := !inst.ExpireAt.IsZero() && now.After(inst.ExpireAt)
+			effectiveExpire := inst.ExpireAt
+			// If locally tracked & actively renewed, honor the newer local AutoReleaseAt so
+			// cloud accounts without tag-write permission never get live nodes prematurely killed.
+			if tracked && knownNode.Status == model.StatusActive && knownNode.AutoReleaseAt.After(effectiveExpire) {
+				effectiveExpire = knownNode.AutoReleaseAt
+			}
+			expired := !effectiveExpire.IsZero() && now.After(effectiveExpire)
 			// Never kill a tracked node that is actively draining during graceful rotation (10m safety cap)
-			if tracked && knownNode.Status == model.StatusDraining && (!expired || now.Sub(inst.ExpireAt) < 10*time.Minute) {
+			if tracked && knownNode.Status == model.StatusDraining && (!expired || now.Sub(effectiveExpire) < 10*time.Minute) {
 				continue
 			}
 			// Grace period: avoid killing a freshly provisioned VM before CreateInstance saves InstanceID to SQLite

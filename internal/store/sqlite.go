@@ -69,6 +69,8 @@ CREATE TABLE IF NOT EXISTS pool_config (
 	gateway_auth_enabled INTEGER NOT NULL,
 	gateway_token TEXT NOT NULL,
 	auto_sync_public_ip INTEGER NOT NULL,
+	sync_ipv6_ingress INTEGER NOT NULL DEFAULT 0,
+	extra_allowed_cidrs_json TEXT NOT NULL DEFAULT '[]',
 	swap_eip_first INTEGER NOT NULL,
 	rotation_enabled INTEGER NOT NULL DEFAULT 0,
 	rotation_mode TEXT NOT NULL DEFAULT 'auto',
@@ -79,6 +81,7 @@ CREATE TABLE IF NOT EXISTS pool_config (
 	singbox_mirror_url TEXT NOT NULL,
 	budget_daily_cny REAL NOT NULL DEFAULT 0,
 	budget_monthly_cny REAL NOT NULL DEFAULT 0,
+	budget_guard_action TEXT NOT NULL DEFAULT 'warn',
 	traffic_price_cny_per_gb REAL NOT NULL DEFAULT 0.8,
 	updated_at TEXT NOT NULL
 );
@@ -212,6 +215,12 @@ CREATE TABLE IF NOT EXISTS cloud_billing_snapshots (
 	synced_at TEXT NOT NULL,
 	error TEXT NOT NULL DEFAULT ''
 );
+
+CREATE TABLE IF NOT EXISTS app_settings (
+	key TEXT PRIMARY KEY,
+	value TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
 `
 	if _, err := s.db.Exec(schema); err != nil {
 		return err
@@ -226,6 +235,9 @@ CREATE TABLE IF NOT EXISTS cloud_billing_snapshots (
 		{"pool_config", "rotation_drain_timeout_sec", "INTEGER NOT NULL DEFAULT 30"},
 		{"pool_config", "budget_daily_cny", "REAL NOT NULL DEFAULT 0"},
 		{"pool_config", "budget_monthly_cny", "REAL NOT NULL DEFAULT 0"},
+		{"pool_config", "budget_guard_action", "TEXT NOT NULL DEFAULT 'warn'"},
+		{"pool_config", "sync_ipv6_ingress", "INTEGER NOT NULL DEFAULT 0"},
+		{"pool_config", "extra_allowed_cidrs_json", "TEXT NOT NULL DEFAULT '[]'"},
 		{"pool_config", "traffic_price_cny_per_gb", "REAL NOT NULL DEFAULT 0.8"},
 		{"nodes", "next_rotate_at", "TEXT NOT NULL DEFAULT ''"},
 		{"billing_records", "price_source", "TEXT NOT NULL DEFAULT 'config-estimate'"},
@@ -282,18 +294,21 @@ func (s *Store) seedDefaults() error {
 			GatewayAuthEnabled:   false,
 			GatewayToken:         "rp_" + crypto.GenerateRandomToken(8),
 			AutoSyncPublicIP:        true,
+			SyncIPv6Ingress:         false,
+			ExtraAllowedCIDRs:       []string{},
 			SwapEIPFirst:            true,
 			RotationEnabled:         false,
 			RotationMode:            model.RotationModeAuto,
 			RotationIntervalMinutes: 60,
 			RotationDrainTimeoutSec: 30,
 			DialTimeoutSec:          4,
-			UDPTimeoutSec:        25,
-			SingBoxMirrorURL:     "https://gh-proxy.com/https://github.com/SagerNet/sing-box/releases/download/v1.9.7/sing-box-1.9.7-linux-amd64.tar.gz",
-			BudgetDailyCNY:       0,
-			BudgetMonthlyCNY:     0,
-			TrafficPriceCNYPerGB: 0.8,
-			UpdatedAt:            time.Now(),
+			UDPTimeoutSec:           25,
+			SingBoxMirrorURL:        "https://gh-proxy.com/https://github.com/SagerNet/sing-box/releases/download/v1.9.7/sing-box-1.9.7-linux-amd64.tar.gz",
+			BudgetDailyCNY:          0,
+			BudgetMonthlyCNY:        0,
+			BudgetGuardAction:       "warn",
+			TrafficPriceCNYPerGB:    0.8,
+			UpdatedAt:               time.Now(),
 		}
 		if err := s.SavePoolConfig(cfg); err != nil {
 			return err
@@ -312,25 +327,25 @@ func (s *Store) GetPoolConfig() (model.PoolConfig, error) {
 	defer s.mu.RUnlock()
 
 	var cfg model.PoolConfig
-	var muxEn, uotEn, authEn, autoSync, swapFirst, rotEn int
-	var updatedStr string
+	var muxEn, uotEn, authEn, autoSync, syncIPv6, swapFirst, rotEn int
+	var extraCIDRsJSON, updatedStr string
 	err := s.db.QueryRow(`
 		SELECT id, pool_name, desired_replicas, protocol, multiplex_enabled, multiplex_max_conns,
 		       multiplex_min_streams, uot_enabled, default_ttl_minutes, lease_renew_minutes,
 		       max_active_conn_per_node, max_dial_per_sec_per_node, max_udp_pps_per_node,
 		       default_routing_mode, gateway_listen_addr, gateway_auth_enabled, gateway_token,
-		       auto_sync_public_ip, swap_eip_first, rotation_enabled, rotation_mode,
+		       auto_sync_public_ip, sync_ipv6_ingress, extra_allowed_cidrs_json, swap_eip_first, rotation_enabled, rotation_mode,
 		       rotation_interval_minutes, rotation_drain_timeout_sec, dial_timeout_sec, udp_timeout_sec,
-		       singbox_mirror_url, budget_daily_cny, budget_monthly_cny, traffic_price_cny_per_gb, updated_at
+		       singbox_mirror_url, budget_daily_cny, budget_monthly_cny, budget_guard_action, traffic_price_cny_per_gb, updated_at
 		FROM pool_config WHERE id = 1
 	`).Scan(
 		&cfg.ID, &cfg.PoolName, &cfg.DesiredReplicas, &cfg.Protocol, &muxEn, &cfg.MultiplexMaxConns,
 		&cfg.MultiplexMinStreams, &uotEn, &cfg.DefaultTTLMinutes, &cfg.LeaseRenewMinutes,
 		&cfg.MaxActiveConnPerNode, &cfg.MaxDialPerSecPerNode, &cfg.MaxUDPPPSPerNode,
 		&cfg.DefaultRoutingMode, &cfg.GatewayListenAddr, &authEn, &cfg.GatewayToken,
-		&autoSync, &swapFirst, &rotEn, &cfg.RotationMode,
+		&autoSync, &syncIPv6, &extraCIDRsJSON, &swapFirst, &rotEn, &cfg.RotationMode,
 		&cfg.RotationIntervalMinutes, &cfg.RotationDrainTimeoutSec, &cfg.DialTimeoutSec, &cfg.UDPTimeoutSec,
-		&cfg.SingBoxMirrorURL, &cfg.BudgetDailyCNY, &cfg.BudgetMonthlyCNY, &cfg.TrafficPriceCNYPerGB, &updatedStr,
+		&cfg.SingBoxMirrorURL, &cfg.BudgetDailyCNY, &cfg.BudgetMonthlyCNY, &cfg.BudgetGuardAction, &cfg.TrafficPriceCNYPerGB, &updatedStr,
 	)
 	if err != nil {
 		return cfg, err
@@ -339,8 +354,18 @@ func (s *Store) GetPoolConfig() (model.PoolConfig, error) {
 	cfg.UoTEnabled = uotEn == 1
 	cfg.GatewayAuthEnabled = authEn == 1
 	cfg.AutoSyncPublicIP = autoSync == 1
+	cfg.SyncIPv6Ingress = syncIPv6 == 1
 	cfg.SwapEIPFirst = swapFirst == 1
 	cfg.RotationEnabled = rotEn == 1
+	if extraCIDRsJSON != "" {
+		_ = json.Unmarshal([]byte(extraCIDRsJSON), &cfg.ExtraAllowedCIDRs)
+	}
+	if cfg.ExtraAllowedCIDRs == nil {
+		cfg.ExtraAllowedCIDRs = []string{}
+	}
+	if cfg.BudgetGuardAction == "" {
+		cfg.BudgetGuardAction = "warn"
+	}
 	if cfg.RotationMode == "" {
 		cfg.RotationMode = model.RotationModeAuto
 	}
@@ -369,16 +394,25 @@ func (s *Store) SavePoolConfig(cfg model.PoolConfig) error {
 	if cfg.RotationDrainTimeoutSec <= 0 {
 		cfg.RotationDrainTimeoutSec = 30
 	}
+	switch cfg.BudgetGuardAction {
+	case "warn", "block-scale", "auto-destroy":
+	default:
+		cfg.BudgetGuardAction = "warn"
+	}
+	if cfg.ExtraAllowedCIDRs == nil {
+		cfg.ExtraAllowedCIDRs = []string{}
+	}
+	extraCIDRsBytes, _ := json.Marshal(cfg.ExtraAllowedCIDRs)
 	_, err := s.db.Exec(`
 		INSERT INTO pool_config (
 			id, pool_name, desired_replicas, protocol, multiplex_enabled, multiplex_max_conns,
 			multiplex_min_streams, uot_enabled, default_ttl_minutes, lease_renew_minutes,
 			max_active_conn_per_node, max_dial_per_sec_per_node, max_udp_pps_per_node,
 			default_routing_mode, gateway_listen_addr, gateway_auth_enabled, gateway_token,
-			auto_sync_public_ip, swap_eip_first, rotation_enabled, rotation_mode,
+			auto_sync_public_ip, sync_ipv6_ingress, extra_allowed_cidrs_json, swap_eip_first, rotation_enabled, rotation_mode,
 			rotation_interval_minutes, rotation_drain_timeout_sec, dial_timeout_sec, udp_timeout_sec,
-			singbox_mirror_url, budget_daily_cny, budget_monthly_cny, traffic_price_cny_per_gb, updated_at
-		) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			singbox_mirror_url, budget_daily_cny, budget_monthly_cny, budget_guard_action, traffic_price_cny_per_gb, updated_at
+		) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			pool_name=excluded.pool_name,
 			desired_replicas=excluded.desired_replicas,
@@ -397,6 +431,8 @@ func (s *Store) SavePoolConfig(cfg model.PoolConfig) error {
 			gateway_auth_enabled=excluded.gateway_auth_enabled,
 			gateway_token=excluded.gateway_token,
 			auto_sync_public_ip=excluded.auto_sync_public_ip,
+			sync_ipv6_ingress=excluded.sync_ipv6_ingress,
+			extra_allowed_cidrs_json=excluded.extra_allowed_cidrs_json,
 			swap_eip_first=excluded.swap_eip_first,
 			rotation_enabled=excluded.rotation_enabled,
 			rotation_mode=excluded.rotation_mode,
@@ -407,6 +443,7 @@ func (s *Store) SavePoolConfig(cfg model.PoolConfig) error {
 			singbox_mirror_url=excluded.singbox_mirror_url,
 			budget_daily_cny=excluded.budget_daily_cny,
 			budget_monthly_cny=excluded.budget_monthly_cny,
+			budget_guard_action=excluded.budget_guard_action,
 			traffic_price_cny_per_gb=excluded.traffic_price_cny_per_gb,
 			updated_at=excluded.updated_at
 	`,
@@ -415,11 +452,11 @@ func (s *Store) SavePoolConfig(cfg model.PoolConfig) error {
 		cfg.DefaultTTLMinutes, cfg.LeaseRenewMinutes, cfg.MaxActiveConnPerNode,
 		cfg.MaxDialPerSecPerNode, cfg.MaxUDPPPSPerNode, cfg.DefaultRoutingMode,
 		cfg.GatewayListenAddr, boolToInt(cfg.GatewayAuthEnabled), cfg.GatewayToken,
-		boolToInt(cfg.AutoSyncPublicIP), boolToInt(cfg.SwapEIPFirst),
+		boolToInt(cfg.AutoSyncPublicIP), boolToInt(cfg.SyncIPv6Ingress), string(extraCIDRsBytes), boolToInt(cfg.SwapEIPFirst),
 		boolToInt(cfg.RotationEnabled), cfg.RotationMode,
 		cfg.RotationIntervalMinutes, cfg.RotationDrainTimeoutSec,
 		cfg.DialTimeoutSec, cfg.UDPTimeoutSec, cfg.SingBoxMirrorURL,
-		cfg.BudgetDailyCNY, cfg.BudgetMonthlyCNY, cfg.TrafficPriceCNYPerGB,
+		cfg.BudgetDailyCNY, cfg.BudgetMonthlyCNY, cfg.BudgetGuardAction, cfg.TrafficPriceCNYPerGB,
 		cfg.UpdatedAt.Format(time.RFC3339Nano),
 	)
 	return err
@@ -1134,4 +1171,33 @@ ORDER BY provider ASC, account_name ASC`)
 		list = append(list, r)
 	}
 	return list, nil
+}
+
+func (s *Store) GetSetting(key string) (string, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var val string
+	err := s.db.QueryRow(`SELECT value FROM app_settings WHERE key = ?`, key).Scan(&val)
+	if err == sql.ErrNoRows {
+		return "", nil
+	}
+	return val, err
+}
+
+func (s *Store) SetSetting(key, value string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, err := s.db.Exec(`
+		INSERT INTO app_settings (key, value, updated_at)
+		VALUES (?, ?, ?)
+		ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at
+	`, key, value, time.Now().Format(time.RFC3339Nano))
+	return err
+}
+
+func (s *Store) DeleteSetting(key string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, err := s.db.Exec(`DELETE FROM app_settings WHERE key = ?`, key)
+	return err
 }

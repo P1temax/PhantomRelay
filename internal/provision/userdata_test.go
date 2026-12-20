@@ -64,8 +64,8 @@ func TestRenderSingBoxAndCloudInitAllProtocols(t *testing.T) {
 			if strings.Contains(script, "mirror.ghproxy.com") {
 				t.Fatalf("deprecated mirror.ghproxy.com was not replaced")
 			}
-			if !strings.Contains(script, "sleep 5400") {
-				t.Fatalf("expected 90m (5400s) dead-man watchdog in cloud-init")
+			if !strings.Contains(script, "INITIAL_TTL=5400") || !strings.Contains(script, "HARD_CAP=86400") || !strings.Contains(script, "PORT=34567") {
+				t.Fatalf("expected activity-aware 90m (5400s) dead-man watchdog in cloud-init")
 			}
 			if tc.needsTLS && !strings.Contains(script, "openssl req -new -x509") {
 				t.Fatalf("expected TLS cert generation for %s", tc.proto)

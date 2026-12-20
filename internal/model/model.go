@@ -95,18 +95,21 @@ type PoolConfig struct {
 	GatewayAuthEnabled   bool         `json:"gateway_auth_enabled"`
 	GatewayToken         string       `json:"gateway_token"`
 	AutoSyncPublicIP        bool         `json:"auto_sync_public_ip"`
+	SyncIPv6Ingress         bool         `json:"sync_ipv6_ingress"`
+	ExtraAllowedCIDRs       []string     `json:"extra_allowed_cidrs"`
 	SwapEIPFirst            bool         `json:"swap_eip_first"`
 	RotationEnabled         bool         `json:"rotation_enabled"`
 	RotationMode            RotationMode `json:"rotation_mode"`
 	RotationIntervalMinutes int          `json:"rotation_interval_minutes"`
 	RotationDrainTimeoutSec int          `json:"rotation_drain_timeout_sec"`
 	DialTimeoutSec          int          `json:"dial_timeout_sec"`
-	UDPTimeoutSec        int          `json:"udp_timeout_sec"`
-	SingBoxMirrorURL     string       `json:"singbox_mirror_url"`
-	BudgetDailyCNY       float64      `json:"budget_daily_cny"`
-	BudgetMonthlyCNY     float64      `json:"budget_monthly_cny"`
-	TrafficPriceCNYPerGB float64      `json:"traffic_price_cny_per_gb"`
-	UpdatedAt            time.Time    `json:"updated_at"`
+	UDPTimeoutSec           int          `json:"udp_timeout_sec"`
+	SingBoxMirrorURL        string       `json:"singbox_mirror_url"`
+	BudgetDailyCNY          float64      `json:"budget_daily_cny"`
+	BudgetMonthlyCNY        float64      `json:"budget_monthly_cny"`
+	BudgetGuardAction       string       `json:"budget_guard_action"` // warn, block-scale, auto-destroy
+	TrafficPriceCNYPerGB    float64      `json:"traffic_price_cny_per_gb"`
+	UpdatedAt               time.Time    `json:"updated_at"`
 }
 
 type Node struct {
@@ -188,6 +191,10 @@ type DashboardSnapshot struct {
 	TotalBytesRx          int64              `json:"total_bytes_rx"`
 	RequestsPerSec        float64            `json:"requests_per_sec"`
 	LocalPublicIP         string             `json:"local_public_ip"`
+	LocalOverseasIP       string             `json:"local_overseas_ip,omitempty"`
+	LocalPublicIPv6       string             `json:"local_public_ipv6,omitempty"`
+	AllowedIngressCIDRs   []string           `json:"allowed_ingress_cidrs,omitempty"`
+	BudgetGuardTriggered  bool               `json:"budget_guard_triggered,omitempty"`
 	GatewayListenAddr     string             `json:"gateway_listen_addr"`
 	EstimatedHourlyCost   float64            `json:"estimated_hourly_cost_cny"`
 	TodayCostCNY          float64            `json:"today_cost_cny"`

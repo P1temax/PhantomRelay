@@ -349,10 +349,11 @@ func (g *MixedGateway) dialTCPWithFailover(parentCtx context.Context, directive 
 			}
 		}
 		if dialErr == nil {
+			slot.RecordSuccess()
 			return slot, remote, nil
 		}
 
-		slot.ErrorsCount.Add(1)
+		slot.RecordFailure()
 		slot.Limiter.ReleaseConn()
 		exclude[slot.Node.ID] = struct{}{}
 		lastSlot = slot
@@ -387,10 +388,11 @@ func (g *MixedGateway) listenUDPWithFailover(parentCtx context.Context, directiv
 		pconn, listenErr := slot.ListenUDP(dialCtx, targetAddr)
 		cancel()
 		if listenErr == nil {
+			slot.RecordSuccess()
 			return slot, pconn, nil
 		}
 
-		slot.ErrorsCount.Add(1)
+		slot.RecordFailure()
 		slot.Limiter.ReleaseConn()
 		exclude[slot.Node.ID] = struct{}{}
 		lastSlot = slot
@@ -798,13 +800,13 @@ func (g *MixedGateway) handleSOCKS5UDPAssociate(tcpConn net.Conn, directive Rout
 		sess.lastUse.Store(time.Now().Unix())
 		destSocks := M.ParseSocksaddr(dstAddr)
 		if _, wErr := sess.pconn.WriteTo(payload, destSocks); wErr != nil {
-			sess.slot.ErrorsCount.Add(1)
+			sess.slot.RecordFailure()
 			// Evict stale session (e.g. bound to a rotated/drained node) and retry once on a fresh active slot
 			evictSession(dstHost, sess)
 			if fresh := openSession(); fresh != nil && fresh.slot.Limiter.AllowUDPPacket() {
 				fresh.lastUse.Store(time.Now().Unix())
 				if _, retryErr := fresh.pconn.WriteTo(payload, destSocks); retryErr != nil {
-					fresh.slot.ErrorsCount.Add(1)
+					fresh.slot.RecordFailure()
 					evictSession(dstHost, fresh)
 				} else {
 					fresh.slot.BytesTx.Add(int64(len(payload)))
@@ -964,7 +966,7 @@ func (g *MixedGateway) handleHTTP(conn net.Conn, br *bufio.Reader) {
 		}
 		cw := &countingWriter{w: remote}
 		if wErr := req.Write(cw); wErr != nil {
-			slot.ErrorsCount.Add(1)
+			slot.RecordFailure()
 			g.ring.Update(recID, func(rec *model.ConnectionRecord) {
 				rec.DurationMs = time.Since(start).Milliseconds()
 				rec.Status = "error"
@@ -976,7 +978,7 @@ func (g *MixedGateway) handleHTTP(conn net.Conn, br *bufio.Reader) {
 		respReader := bufio.NewReader(remote)
 		resp, rErr := http.ReadResponse(respReader, req)
 		if rErr != nil {
-			slot.ErrorsCount.Add(1)
+			slot.RecordFailure()
 			g.ring.Update(recID, func(rec *model.ConnectionRecord) {
 				rec.DurationMs = time.Since(start).Milliseconds()
 				rec.BytesTx = tx

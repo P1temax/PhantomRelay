@@ -14,6 +14,7 @@ export type NodeStatus =
 
 export type RoutingMode = 'rr' | 'dst-ip-hash' | 'sticky' | 'lowest-latency' | 'priority' | 'region'
 export type RotationMode = 'auto' | 'swap-eip' | 'recreate-vm'
+export type BudgetGuardAction = 'warn' | 'block-scale' | 'auto-destroy'
 
 export interface CloudAccount {
   id: string
@@ -88,6 +89,8 @@ export interface PoolConfig {
   gateway_auth_enabled: boolean
   gateway_token: string
   auto_sync_public_ip: boolean
+  sync_ipv6_ingress?: boolean
+  extra_allowed_cidrs?: string[]
   swap_eip_first: boolean
   rotation_enabled: boolean
   rotation_mode: RotationMode
@@ -98,6 +101,7 @@ export interface PoolConfig {
   singbox_mirror_url: string
   budget_daily_cny?: number
   budget_monthly_cny?: number
+  budget_guard_action?: BudgetGuardAction
   traffic_price_cny_per_gb?: number
   updated_at?: string
 }
@@ -180,6 +184,10 @@ export interface DashboardSnapshot {
   total_bytes_rx: number
   requests_per_sec: number
   local_public_ip: string
+  local_overseas_ip?: string
+  local_public_ipv6?: string
+  allowed_ingress_cidrs?: string[]
+  budget_guard_triggered?: boolean
   gateway_listen_addr: string
   estimated_hourly_cost_cny: number
   today_cost_cny?: number
@@ -352,4 +360,25 @@ export interface CloudBillSnapshot {
   source: string
   synced_at: string
   error?: string
+}
+
+export interface SecurityGroupSyncReport {
+  egress: {
+    direct_ipv4: string
+    overseas_ipv4?: string
+    direct_ipv6?: string
+    updated_at?: string
+  }
+  allowed_cidrs: string[]
+  synced_targets: number
+  failed_targets: number
+  errors?: string[]
+}
+
+export interface AuthStatus {
+  enabled: boolean
+  authenticated: boolean
+  mode: 'ephemeral' | 'fixed' | 'override' | 'disabled' | string
+  password_file_hint?: string
+  can_change: boolean
 }

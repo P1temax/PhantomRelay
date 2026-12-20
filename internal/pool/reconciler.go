@@ -38,16 +38,17 @@ type Manager struct {
 
 	onEvent EventHook
 
-	reconcileMu      sync.Mutex
-	inFlight         int
-	surgeCount       int
-	swappingCount    int
-	pendingSlots     []provisionIntent
-	replacedBadNodes map[string]bool
-	rotateMu         sync.Mutex
-	rotating         bool
-	rotatingNodes    map[string]bool
-	startedAt        time.Time
+	reconcileMu       sync.Mutex
+	inFlight          int
+	surgeCount        int
+	swappingCount     int
+	pendingSlots      []provisionIntent
+	replacedBadNodes  map[string]bool
+	rotateMu          sync.Mutex
+	rotating          bool
+	rotatingNodes     map[string]bool
+	lastBudgetAlertAt time.Time
+	startedAt         time.Time
 }
 
 func NewManager(st *store.Store, reg *cloud.Registry, obPool *gateway.OutboundPool, gw *gateway.MixedGateway, onEvent EventHook) *Manager {
@@ -75,6 +76,29 @@ func (m *Manager) Emit(level, category, nodeID, msg string) {
 
 func (m *Manager) LocalPublicIP() string {
 	return m.ipWatcher.CurrentIP()
+}
+
+func (m *Manager) EgressSnapshot() EgressSnapshot {
+	return m.ipWatcher.CurrentSnapshot()
+}
+
+func (m *Manager) DesiredIngressCIDRs(cfg model.PoolConfig) []string {
+	snap := m.ipWatcher.CurrentSnapshot()
+	return cloud.BuildDesiredCIDRs(
+		snap.DirectIPv4,
+		snap.OverseasIPv4,
+		snap.DirectIPv6,
+		cfg.SyncIPv6Ingress,
+		cfg.ExtraAllowedCIDRs,
+	)
+}
+
+type SecurityGroupSyncReport struct {
+	Egress        EgressSnapshot `json:"egress"`
+	AllowedCIDRs  []string       `json:"allowed_cidrs"`
+	SyncedTargets int            `json:"synced_targets"`
+	FailedTargets int            `json:"failed_targets"`
+	Errors        []string       `json:"errors,omitempty"`
 }
 
 func (m *Manager) UptimeSeconds() int64 {
@@ -202,6 +226,32 @@ func (m *Manager) Start(ctx context.Context) {
 	// Restore existing persisted non-destroyed nodes (e.g. real cloud nodes surviving restart)
 	m.restoreExistingNodes()
 
+	// Synchronously probe egress IPs with a short timeout before starting reconciler so initial
+	// VM provisioning never falls back to 127.0.0.1/32 due to a startup race.
+	initCtx, initCancel := context.WithTimeout(ctx, 3500*time.Millisecond)
+	m.ipWatcher.RefreshSilent(initCtx)
+	initCancel()
+
+	// If cloud nodes survived restart and auto-sync is on, reconcile SG rules against current egress IPs.
+	if cfg, err := m.store.GetPoolConfig(); err == nil && cfg.AutoSyncPublicIP {
+		if nodes, nErr := m.store.ListNodes(false); nErr == nil {
+			hasCloudNode := false
+			for _, n := range nodes {
+				if n.Provider != model.ProviderLocalSim && n.Status != model.StatusDestroyed && n.Status != model.StatusFailed {
+					hasCloudNode = true
+					break
+				}
+			}
+			if hasCloudNode {
+				go func() {
+					syncCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
+					defer cancel()
+					m.SyncAllSecurityGroups(syncCtx, false)
+				}()
+			}
+		}
+	}
+
 	go m.ipWatcher.Start(ctx)
 	go m.reaper.Start(ctx)
 	go m.reconcileLoop(ctx)
@@ -290,13 +340,50 @@ func probeNodeReadiness(ctx context.Context, node model.Node, attempts int, inte
 	return 0, false
 }
 
+func (m *Manager) probeNewNodeReadiness(ctx context.Context, node model.Node, attempts int, interval time.Duration) (int64, bool) {
+	if node.Protocol != model.ProtocolHysteria2 {
+		return probeNodeReadiness(ctx, node, attempts, interval)
+	}
+	// Hysteria2 is UDP/QUIC-only: attach as StatusChecking (ready=false, hidden from ActiveSlots)
+	// so ProbeHealth can exercise the real QUIC tunnel before exposing the node to live routing.
+	checkingNode := node
+	checkingNode.Status = model.StatusChecking
+	if err := m.pool.AddOrReplace(checkingNode); err != nil {
+		return 0, false
+	}
+	if attempts < 1 {
+		attempts = 1
+	}
+	for i := 0; i < attempts; i++ {
+		if ctx.Err() != nil {
+			m.pool.DrainAndRemove(node.ID, time.Second)
+			return 0, false
+		}
+		if slot := m.pool.Get(node.ID); slot != nil {
+			if rtt, err := slot.ProbeHealth(ctx, false); err == nil {
+				return rtt, true
+			}
+		}
+		if i+1 < attempts {
+			select {
+			case <-ctx.Done():
+				m.pool.DrainAndRemove(node.ID, time.Second)
+				return 0, false
+			case <-time.After(interval):
+			}
+		}
+	}
+	m.pool.DrainAndRemove(node.ID, time.Second)
+	return 0, false
+}
+
 func (m *Manager) resumeCheckingNode(node model.Node) {
 	attempts := 20
 	if time.Since(node.CreatedAt) > 5*time.Minute {
 		attempts = 3
 	}
-	// Probe TCP reachability BEFORE exposing the outbound slot to gateway routing
-	latMs, ready := probeNodeReadiness(context.Background(), node, attempts, 3*time.Second)
+	// Probe readiness (TCP or Hysteria2 QUIC) BEFORE exposing the outbound slot to gateway routing
+	latMs, ready := m.probeNewNodeReadiness(context.Background(), node, attempts, 3*time.Second)
 	if !ready {
 		node.Status = model.StatusFailed
 		node.LastError = "重启后探活仍不可达，自动清理补位"
@@ -327,34 +414,84 @@ func (m *Manager) resumeCheckingNode(node model.Node) {
 	m.Emit("success", "reconciler", node.ID, fmt.Sprintf("节点 %s 重启恢复上线 [出口IP: %s | 延迟: %dms]", node.Name, node.PublicIP, latMs))
 }
 
-func (m *Manager) handleLocalIPChanged(oldIP, newIP string) {
+func (m *Manager) handleLocalIPChanged(oldSnap, newSnap EgressSnapshot) {
 	cfg, err := m.store.GetPoolConfig()
 	if err != nil || !cfg.AutoSyncPublicIP {
 		return
 	}
-	m.Emit("warn", "security", "", fmt.Sprintf("检测到本机出口公网 IP 变更: %s -> %s，正在同步云主机安全组 /32 白名单", oldIP, newIP))
-	accounts, err := m.store.ListAccounts(true)
-	if err != nil {
+	oldCIDRs := cloud.BuildDesiredCIDRs(oldSnap.DirectIPv4, oldSnap.OverseasIPv4, oldSnap.DirectIPv6, cfg.SyncIPv6Ingress, cfg.ExtraAllowedCIDRs)
+	newCIDRs := cloud.BuildDesiredCIDRs(newSnap.DirectIPv4, newSnap.OverseasIPv4, newSnap.DirectIPv6, cfg.SyncIPv6Ingress, cfg.ExtraAllowedCIDRs)
+	if len(newCIDRs) == 0 || strings.Join(oldCIDRs, ",") == strings.Join(newCIDRs, ",") {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	m.Emit("warn", "security", "", fmt.Sprintf("检测到本机出口公网 IP 变更，正在同步云主机安全组白名单 [%s]", strings.Join(newCIDRs, ", ")))
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
+	m.SyncAllSecurityGroups(ctx, false)
+}
+
+// SyncAllSecurityGroups refreshes egress IPs (when refreshFirst is true) and concurrently
+// reconciles security groups across all enabled real cloud accounts and regions.
+func (m *Manager) SyncAllSecurityGroups(ctx context.Context, refreshFirst bool) SecurityGroupSyncReport {
+	if refreshFirst {
+		rCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		m.ipWatcher.RefreshSilent(rCtx)
+		cancel()
+	}
+	cfg, _ := m.store.GetPoolConfig()
+	snap := m.ipWatcher.CurrentSnapshot()
+	desiredCIDRs := m.DesiredIngressCIDRs(cfg)
+	report := SecurityGroupSyncReport{
+		Egress:       snap,
+		AllowedCIDRs: desiredCIDRs,
+	}
+	if len(desiredCIDRs) == 0 {
+		return report
+	}
+	accounts, err := m.store.ListAccounts(true)
+	if err != nil {
+		report.Errors = append(report.Errors, err.Error())
+		return report
+	}
+
+	var mu sync.Mutex
+	var wg sync.WaitGroup
 	for _, acc := range accounts {
 		if !acc.Enabled || acc.Provider == model.ProviderLocalSim {
 			continue
 		}
-		prov, err := m.providers.Get(acc.Provider)
-		if err != nil {
+		prov, pErr := m.providers.Get(acc.Provider)
+		if pErr != nil {
 			continue
 		}
 		for _, region := range acc.Regions {
-			if err := prov.SyncSecurityGroup(ctx, acc, region, oldIP, newIP); err != nil {
-				m.Emit("error", "security", "", fmt.Sprintf("安全组同步失败 (%s/%s): %v", acc.Provider, region, err))
-			} else {
-				m.Emit("success", "security", "", fmt.Sprintf("安全组已锁定至 %s/32 (%s/%s)", newIP, acc.Provider, region))
-			}
+			wg.Add(1)
+			go func(a model.CloudAccount, reg string, p cloud.Provider) {
+				defer wg.Done()
+				subCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+				defer cancel()
+				var syncErr error
+				if cidrSyncer, ok := p.(cloud.SecurityGroupCIDRSyncer); ok {
+					syncErr = cidrSyncer.SyncSecurityGroupCIDRs(subCtx, a, reg, desiredCIDRs)
+				} else {
+					syncErr = p.SyncSecurityGroup(subCtx, a, reg, "", snap.DirectIPv4)
+				}
+				mu.Lock()
+				defer mu.Unlock()
+				if syncErr != nil {
+					report.FailedTargets++
+					msg := fmt.Sprintf("安全组同步失败 (%s/%s): %v", a.Provider, reg, syncErr)
+					report.Errors = append(report.Errors, msg)
+					m.Emit("error", "security", "", msg)
+				} else {
+					report.SyncedTargets++
+					m.Emit("success", "security", "", fmt.Sprintf("安全组白名单已对齐 [%s] (%s/%s)", strings.Join(desiredCIDRs, ", "), a.Provider, reg))
+				}
+			}(acc, region, prov)
 		}
 	}
+	wg.Wait()
+	return report
 }
 
 func (m *Manager) reconcileLoop(ctx context.Context) {
@@ -440,6 +577,32 @@ func (m *Manager) ReconcileOnce(ctx context.Context) {
 	desired := cfg.DesiredReplicas
 	if desired < 0 {
 		desired = 0
+	}
+
+	// Budget hard-guard enforcement: block scale-out or auto-destroy when daily/monthly cap is exceeded.
+	if cfg.BudgetDailyCNY > 0 || cfg.BudgetMonthlyCNY > 0 {
+		if bSum, bErr := m.BillingSummary(1, 1); bErr == nil && (bSum.DailyBudgetExceeded || bSum.MonthlyBudgetExceeded) {
+			switch cfg.BudgetGuardAction {
+			case "auto-destroy":
+				if desired > 0 || len(healthyOrBooting) > 0 {
+					m.Emit("error", "reaper", "", fmt.Sprintf("预算超限触发硬熔断（日消费 ¥%.2f / 月消费 ¥%.2f），自动归零并销毁全部托管节点！", bSum.TodayCostCNY, bSum.MonthCostCNY))
+					go func() {
+						dCtx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+						defer cancel()
+						_, _ = m.EmergencyDestroyAll(dCtx)
+					}()
+				}
+				return
+			case "block-scale":
+				if current < desired {
+					if time.Since(m.lastBudgetAlertAt) > time.Minute {
+						m.lastBudgetAlertAt = time.Now()
+						m.Emit("warn", "reconciler", "", fmt.Sprintf("预算已超限（日消费 ¥%.2f / 月消费 ¥%.2f），已触发熔断阻止自动扩容", bSum.TodayCostCNY, bSum.MonthCostCNY))
+					}
+					return
+				}
+			}
+		}
 	}
 
 	if current < desired {
@@ -637,6 +800,13 @@ func (m *Manager) AddNodes(ctx context.Context, accountID, region string, count 
 		m.reconcileMu.Unlock()
 		return 0, "", 0, err
 	}
+	if (cfg.BudgetDailyCNY > 0 || cfg.BudgetMonthlyCNY > 0) &&
+		(cfg.BudgetGuardAction == "block-scale" || cfg.BudgetGuardAction == "auto-destroy") {
+		if bSum, bErr := m.BillingSummary(1, 1); bErr == nil && (bSum.DailyBudgetExceeded || bSum.MonthlyBudgetExceeded) {
+			m.reconcileMu.Unlock()
+			return 0, "", 0, fmt.Errorf("已触发预算超限保护（日消费 ¥%.2f / 月消费 ¥%.2f），已阻止新增节点", bSum.TodayCostCNY, bSum.MonthCostCNY)
+		}
+	}
 	if cfg.DesiredReplicas+count > 100 {
 		m.reconcileMu.Unlock()
 		return 0, "", 0, fmt.Errorf("期望节点总数不能超过 100 台")
@@ -809,6 +979,13 @@ func (m *Manager) provisionNodeWithOptions(ctx context.Context, cfg model.PoolCo
 		return nil, err
 	}
 
+	if acc.Provider != model.ProviderLocalSim && m.ipWatcher.CurrentSnapshot().DirectIPv4 == "" {
+		rCtx, rCancel := context.WithTimeout(ctx, 3500*time.Millisecond)
+		m.ipWatcher.RefreshSilent(rCtx)
+		rCancel()
+	}
+	allowedCIDRs := m.DesiredIngressCIDRs(cfg)
+
 	provCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	res, err := prov.CreateInstance(provCtx, cloud.ProvisionRequest{
 		Account:       acc,
@@ -821,6 +998,7 @@ func (m *Manager) provisionNodeWithOptions(ctx context.Context, cfg model.PoolCo
 		UoT:           cfg.UoTEnabled,
 		MirrorURL:     cfg.SingBoxMirrorURL,
 		LocalPublicIP: m.LocalPublicIP(),
+		AllowedCIDRs:  allowedCIDRs,
 		AutoReleaseAt: releaseAt,
 		PoolName:      cfg.PoolName,
 	})
@@ -842,7 +1020,11 @@ func (m *Manager) provisionNodeWithOptions(ctx context.Context, cfg model.PoolCo
 	node.Status = model.StatusChecking
 	_ = m.store.UpsertNode(node)
 	m.startBillingForNode(ctx, node, acc.Name, cfg)
-	m.Emit("info", "cloud", nodeID, fmt.Sprintf("云主机已创建 [%s | %s:%d | 地域: %s | 白名单: %s/32]，等待 cloud-init 启动 sing-box...", node.InstanceID, node.PublicIP, node.ListenPort, node.Region, m.LocalPublicIP()))
+	whitelistDisplay := strings.Join(allowedCIDRs, ", ")
+	if whitelistDisplay == "" {
+		whitelistDisplay = m.LocalPublicIP() + "/32"
+	}
+	m.Emit("info", "cloud", nodeID, fmt.Sprintf("云主机已创建 [%s | %s:%d | 地域: %s | 白名单: %s]，等待 cloud-init 启动 sing-box...", node.InstanceID, node.PublicIP, node.ListenPort, node.Region, whitelistDisplay))
 
 	// Probe node readiness BEFORE registering into OutboundPool so unready StatusChecking
 	// nodes never receive live TCP/UDP traffic while cloud-init is still starting sing-box.
@@ -852,7 +1034,7 @@ func (m *Manager) provisionNodeWithOptions(ctx context.Context, cfg model.PoolCo
 		maxProbeAttempts = 3
 		probeInterval = 300 * time.Millisecond
 	}
-	latMs, ready := probeNodeReadiness(ctx, node, maxProbeAttempts, probeInterval)
+	latMs, ready := m.probeNewNodeReadiness(ctx, node, maxProbeAttempts, probeInterval)
 	if !ready {
 		node.Status = model.StatusFailed
 		node.LastError = "节点健康检查超时，sing-box 端口不可达"
@@ -1016,7 +1198,7 @@ func (m *Manager) SwapNodeIP(ctx context.Context, nodeID string, isBanTriggered 
 		if target.Provider == model.ProviderLocalSim {
 			probeWait = 150 * time.Millisecond
 		}
-		if rtt, ready := probeNodeReadiness(ctx, *target, 5, probeWait); ready {
+		if rtt, ready := m.probeNewNodeReadiness(ctx, *target, 5, probeWait); ready {
 			target.Status = model.StatusActive
 			target.LatencyMs = rtt
 			target.LastHealthAt = time.Now()
@@ -1159,12 +1341,16 @@ func (m *Manager) EmergencyDestroyAll(ctx context.Context) (int, error) {
 		}(n.ID)
 	}
 	wg.Wait()
-	_, _ = m.reaper.SweepOnce(ctx)
+	_, _ = m.reaper.SweepOnceWithOptions(ctx, true)
 	return count, nil
 }
 
 func (m *Manager) RunReaper(ctx context.Context) (int, error) {
 	return m.reaper.SweepOnce(ctx)
+}
+
+func (m *Manager) RunReaperWithOptions(ctx context.Context, includeDisabled bool) (int, error) {
+	return m.reaper.SweepOnceWithOptions(ctx, includeDisabled)
 }
 
 func (m *Manager) ReorderNodes(orderedIDs []string) error {
@@ -1204,7 +1390,9 @@ func (m *Manager) runHealthChecks(ctx context.Context) {
 		if slot == nil {
 			continue
 		}
-		rtt, err := slot.ProbeTCPPort(ctx)
+		round := slot.ProbeRound.Add(1)
+		deepCheck := round%5 == 0
+		rtt, err := slot.ProbeHealth(ctx, deepCheck)
 		// Sync live traffic counters into SQLite
 		n.ActiveConns = slot.Limiter.ActiveConns()
 		n.TotalConns = slot.TotalConns.Load()
@@ -1229,6 +1417,64 @@ func (m *Manager) runHealthChecks(ctx context.Context) {
 		}
 		_ = m.store.UpsertNode(n)
 		_ = m.store.SyncActiveIPStats(n.ID, n.PublicIP, n.TotalConns, n.BytesTx, n.BytesRx)
+	}
+
+	m.evaluatePassiveAutoBan(ctx, nodes)
+}
+
+// evaluatePassiveAutoBan inspects rolling 60s error rates across active cloud nodes
+// and automatically triggers EIP hot-swap rotation when a single node spikes (>=10 reqs & >=60% error rate),
+// while suppressing false positives if all nodes fail simultaneously (local network drop).
+func (m *Manager) evaluatePassiveAutoBan(ctx context.Context, nodes []model.Node) {
+	type candidate struct {
+		node  model.Node
+		slot  *gateway.OutboundSlot
+		total int64
+		errs  int64
+		rate  float64
+	}
+	var activeCloud int
+	var severeAll int
+	var triggers []candidate
+	nowUnix := time.Now().Unix()
+
+	for _, n := range nodes {
+		if n.Status != model.StatusActive || n.Provider == model.ProviderLocalSim {
+			continue
+		}
+		slot := m.pool.Get(n.ID)
+		if slot == nil || slot.Window == nil {
+			continue
+		}
+		activeCloud++
+		total, errs, rate := slot.Window.Stats()
+		if total >= 10 && rate >= 0.80 {
+			severeAll++
+		}
+		if total >= 10 && rate >= 0.60 {
+			last := slot.LastAutoBanAt.Load()
+			if nowUnix-last >= 180 {
+				triggers = append(triggers, candidate{node: n, slot: slot, total: total, errs: errs, rate: rate})
+			}
+		}
+	}
+	// If >=2 cloud nodes exist and every single one is failing heavily, suspect local ISP/VPN outage, not per-IP ban.
+	if activeCloud >= 2 && severeAll == activeCloud {
+		return
+	}
+	for _, c := range triggers {
+		prev := c.slot.LastAutoBanAt.Load()
+		if !c.slot.LastAutoBanAt.CompareAndSwap(prev, nowUnix) {
+			continue
+		}
+		c.slot.Window.Reset()
+		m.Emit("warn", "health", c.node.ID, fmt.Sprintf("被动风控熔断: 节点 %s (%s) 近 60s 失败率 %.0f%% (%d/%d)，自动触发极速换血", c.node.Name, c.node.PublicIP, c.rate*100, c.errs, c.total))
+		nodeID := c.node.ID
+		go func() {
+			swapCtx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
+			defer cancel()
+			_, _ = m.SwapNodeIP(swapCtx, nodeID, true)
+		}()
 	}
 }
 
@@ -1332,31 +1578,42 @@ func (m *Manager) Snapshot() model.DashboardSnapshot {
 	activeConns, totalReqs, totalUDP, bytesTx, bytesRx, rps, recentConns := m.gw.Metrics()
 
 	var todayCost, totalCost float64
+	budgetTriggered := false
 	if bSum, err := m.BillingSummary(1, 1); err == nil {
 		todayCost = bSum.TodayCostCNY
 		totalCost = bSum.TotalCostCNY
+		if (bSum.DailyBudgetExceeded || bSum.MonthlyBudgetExceeded) &&
+			(cfg.BudgetGuardAction == "block-scale" || cfg.BudgetGuardAction == "auto-destroy") {
+			budgetTriggered = true
+		}
 	}
+	egressSnap := m.ipWatcher.CurrentSnapshot()
+	allowedCIDRs := m.DesiredIngressCIDRs(cfg)
 
 	return model.DashboardSnapshot{
-		Timestamp:           time.Now(),
-		PoolConfig:          cfg,
-		Nodes:               nodes,
-		ActiveNodes:         activeCount,
-		DesiredNodes:        cfg.DesiredReplicas,
-		TotalActiveConns:    activeConns,
-		TotalRequests:       totalReqs,
-		TotalUDPSessions:    totalUDP,
-		TotalBytesTx:        bytesTx,
-		TotalBytesRx:        bytesRx,
-		RequestsPerSec:      rps,
-		LocalPublicIP:       m.LocalPublicIP(),
-		GatewayListenAddr:   m.gw.ListenAddr(),
-		EstimatedHourlyCost: estHourlyCost,
-		TodayCostCNY:        todayCost,
-		TotalCostCNY:        totalCost,
-		UptimeSec:           m.UptimeSeconds(),
-		RecentConnections:   recentConns,
-		RecentEvents:        events,
+		Timestamp:            time.Now(),
+		PoolConfig:           cfg,
+		Nodes:                nodes,
+		ActiveNodes:          activeCount,
+		DesiredNodes:         cfg.DesiredReplicas,
+		TotalActiveConns:     activeConns,
+		TotalRequests:        totalReqs,
+		TotalUDPSessions:     totalUDP,
+		TotalBytesTx:         bytesTx,
+		TotalBytesRx:         bytesRx,
+		RequestsPerSec:       rps,
+		LocalPublicIP:        m.LocalPublicIP(),
+		LocalOverseasIP:      egressSnap.OverseasIPv4,
+		LocalPublicIPv6:      egressSnap.DirectIPv6,
+		AllowedIngressCIDRs:  allowedCIDRs,
+		BudgetGuardTriggered: budgetTriggered,
+		GatewayListenAddr:    m.gw.ListenAddr(),
+		EstimatedHourlyCost:  estHourlyCost,
+		TodayCostCNY:         todayCost,
+		TotalCostCNY:         totalCost,
+		UptimeSec:            m.UptimeSeconds(),
+		RecentConnections:    recentConns,
+		RecentEvents:         events,
 	}
 }
 

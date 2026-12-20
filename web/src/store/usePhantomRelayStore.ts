@@ -11,8 +11,10 @@ import {
   type ResolvedLanguage,
 } from '@/lib/i18n'
 import { getBillingMessages } from '@/lib/billingI18n'
+import { getAuthMessages } from '@/lib/authI18n'
 import type {
   AccountCheckResult,
+  AuthStatus,
   BillingSummary,
   CloudAccount,
   DashboardSnapshot,
@@ -24,6 +26,7 @@ import type {
   ProvisionPreview,
   ProxyNode,
   RegionInfo,
+  SecurityGroupSyncReport,
   SpotCheckResult,
   TUNConfig,
   TUNStatus,
@@ -46,6 +49,29 @@ export type ThemeMode = 'system' | 'light' | 'dark'
 export type ResolvedTheme = 'light' | 'dark'
 
 const THEME_STORAGE_KEY = 'phantomrelay-theme'
+const AUTH_TOKEN_STORAGE_KEY = 'phantomrelay-console-token'
+
+function readStoredAuthToken(): string {
+  if (typeof window === 'undefined') return ''
+  try {
+    return window.sessionStorage.getItem(AUTH_TOKEN_STORAGE_KEY) || ''
+  } catch {
+    return ''
+  }
+}
+
+function writeStoredAuthToken(token: string) {
+  if (typeof window === 'undefined') return
+  try {
+    if (token) {
+      window.sessionStorage.setItem(AUTH_TOKEN_STORAGE_KEY, token)
+    } else {
+      window.sessionStorage.removeItem(AUTH_TOKEN_STORAGE_KEY)
+    }
+  } catch {
+    // ignore storage quota/sandbox errors
+  }
+}
 
 function getSystemTheme(): ResolvedTheme {
   if (typeof window !== 'undefined' && window.matchMedia('(prefers-color-scheme: dark)').matches) {
@@ -97,6 +123,11 @@ interface ToastItem {
 }
 
 interface PhantomRelayState {
+  authToken: string
+  authStatus: AuthStatus | null
+  authChecking: boolean
+  authBusy: boolean
+  authError: string
   wsConnected: boolean
   loading: boolean
   activeTab: NavTab
@@ -116,6 +147,7 @@ interface PhantomRelayState {
   billingSummary: BillingSummary | null
   billingLoading: boolean
   billingSyncing: boolean
+  syncingSG: boolean
   preview: ProvisionPreview | null
   tunStatus: TUNStatus | null
   tunBusy: boolean
@@ -138,6 +170,16 @@ interface PhantomRelayState {
   setLanguage: (mode: LanguageMode) => void
   pushToast: (title: string, variant?: ToastItem['variant']) => void
   dismissToast: (id: string) => void
+
+  checkAuthStatus: () => Promise<AuthStatus | null>
+  loginConsole: (password: string) => Promise<boolean>
+  logoutConsole: () => Promise<void>
+  updateConsolePassword: (req: {
+    action: 'set-fixed' | 'reset-random'
+    current_password: string
+    new_password?: string
+  }) => Promise<{ ok: boolean; new_password?: string; error?: string }>
+  exportBillingCSV: () => Promise<void>
 
   connectWS: () => () => void
   fetchInitial: () => Promise<void>
@@ -175,6 +217,7 @@ interface PhantomRelayState {
   deleteNode: (nodeId: string, shrink?: boolean) => Promise<void>
   emergencyDestroyAll: () => Promise<void>
   runReaper: () => Promise<void>
+  syncSecurityGroups: () => Promise<void>
   saveAccount: (acc: Partial<CloudAccount>) => Promise<void>
   deleteAccount: (id: string) => Promise<void>
   checkAccount: (id: string) => Promise<void>
@@ -198,11 +241,26 @@ interface PhantomRelayState {
 }
 
 async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
+  const token = usePhantomRelayStore.getState().authToken
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    ...((init?.headers as Record<string, string>) || {}),
+  }
+  if (token && !headers.Authorization) {
+    headers.Authorization = `Bearer ${token}`
+  }
   const res = await fetch(apiUrl(path), {
-    headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) },
     ...init,
+    headers,
   })
   const data = await res.json().catch(() => ({}))
+  if (res.status === 401 && path !== '/api/v1/auth/login') {
+    writeStoredAuthToken('')
+    usePhantomRelayStore.setState((s) => ({
+      authToken: '',
+      authStatus: s.authStatus ? { ...s.authStatus, authenticated: false } : { enabled: true, authenticated: false, mode: 'ephemeral', can_change: true },
+    }))
+  }
   if (!res.ok) {
     throw new Error(data.error || `HTTP ${res.status}`)
   }
@@ -210,6 +268,11 @@ async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const usePhantomRelayStore = create<PhantomRelayState>((set, get) => ({
+  authToken: readStoredAuthToken(),
+  authStatus: null,
+  authChecking: true,
+  authBusy: false,
+  authError: '',
   wsConnected: false,
   loading: true,
   activeTab: 'nodes',
@@ -232,6 +295,7 @@ export const usePhantomRelayStore = create<PhantomRelayState>((set, get) => ({
   billingSummary: null,
   billingLoading: false,
   billingSyncing: false,
+  syncingSG: false,
   preview: null,
   tunStatus: null,
   tunBusy: false,
@@ -417,7 +481,9 @@ export const usePhantomRelayStore = create<PhantomRelayState>((set, get) => ({
 
     const open = () => {
       if (closed) return
-      ws = new WebSocket(wsUrl())
+      const currentAuth = get().authStatus
+      if (currentAuth?.enabled && !currentAuth.authenticated) return
+      ws = new WebSocket(wsUrl(get().authToken))
       ws.onopen = () => {
         set({ wsConnected: true, loading: false })
         if (get().accounts.length === 0 || !get().snapshot) {
@@ -730,12 +796,41 @@ export const usePhantomRelayStore = create<PhantomRelayState>((set, get) => ({
   runReaper: async () => {
     const t = getMessages(get().resolvedLanguage).toast
     try {
-      const res = await apiFetch<{ reaped: number }>('/api/v1/pool/reaper', {
+      const res = await apiFetch<{ reaped: number }>('/api/v1/pool/reaper?include_disabled=true', {
         method: 'POST',
       })
       get().pushToast(t.reaperDone(res.reaped), 'success')
     } catch (e) {
       get().pushToast(t.reaperFailed((e as Error).message), 'destructive')
+    }
+  },
+
+  syncSecurityGroups: async () => {
+    const t = getMessages(get().resolvedLanguage).toast
+    set({ syncingSG: true })
+    try {
+      const rep = await apiFetch<SecurityGroupSyncReport>('/api/v1/security/sync', {
+        method: 'POST',
+      })
+      set((s) => ({
+        syncingSG: false,
+        snapshot: s.snapshot
+          ? {
+              ...s.snapshot,
+              local_public_ip: rep.egress.direct_ipv4 || s.snapshot.local_public_ip,
+              local_overseas_ip: rep.egress.overseas_ipv4 || '',
+              local_public_ipv6: rep.egress.direct_ipv6 || '',
+              allowed_ingress_cidrs: rep.allowed_cidrs || [],
+            }
+          : s.snapshot,
+      }))
+      get().pushToast(
+        t.sgSynced(rep.synced_targets, rep.failed_targets, (rep.allowed_cidrs || []).length),
+        rep.failed_targets > 0 ? 'destructive' : 'success',
+      )
+    } catch (e) {
+      set({ syncingSG: false })
+      get().pushToast(t.sgSyncFailed((e as Error).message), 'destructive')
     }
   },
 
@@ -880,6 +975,114 @@ export const usePhantomRelayStore = create<PhantomRelayState>((set, get) => ({
       get().pushToast(bm.toastCloudSynced, 'success')
     } catch (e) {
       set({ billingSyncing: false })
+      get().pushToast((e as Error).message, 'destructive')
+    }
+  },
+
+  checkAuthStatus: async () => {
+    set({ authChecking: true })
+    for (let attempt = 0; attempt < 8; attempt++) {
+      try {
+        const st = await apiFetch<AuthStatus>('/api/v1/auth/status')
+        if (st.enabled && !st.authenticated && get().authToken) {
+          writeStoredAuthToken('')
+          set({ authToken: '' })
+        }
+        set({ authStatus: st, authChecking: false, authError: '' })
+        return st
+      } catch {
+        // Sidecar may still be warming up on first launch; retry briefly
+        await new Promise((r) => setTimeout(r, 350))
+      }
+    }
+    set({ authChecking: false })
+    return null
+  },
+
+  loginConsole: async (password) => {
+    set({ authBusy: true, authError: '' })
+    try {
+      const res = await apiFetch<{ token: string; status: AuthStatus }>('/api/v1/auth/login', {
+        method: 'POST',
+        body: JSON.stringify({ password }),
+      })
+      writeStoredAuthToken(res.token || '')
+      set({
+        authToken: res.token || '',
+        authStatus: res.status || { enabled: true, authenticated: true, mode: 'ephemeral', can_change: true },
+        authBusy: false,
+        authError: '',
+      })
+      return true
+    } catch (e) {
+      const msg = (e as Error).message
+      set({ authBusy: false, authError: msg })
+      return false
+    }
+  },
+
+  logoutConsole: async () => {
+    const am = getAuthMessages(get().resolvedLanguage)
+    try {
+      await apiFetch('/api/v1/auth/logout', { method: 'POST' })
+    } catch {
+      // ignore
+    }
+    writeStoredAuthToken('')
+    set((s) => ({
+      authToken: '',
+      authStatus: s.authStatus ? { ...s.authStatus, authenticated: false } : null,
+      wsConnected: false,
+    }))
+    get().pushToast(am.lockedToast, 'default')
+  },
+
+  updateConsolePassword: async (req) => {
+    const am = getAuthMessages(get().resolvedLanguage)
+    try {
+      const res = await apiFetch<{ ok: boolean; new_password?: string; status?: AuthStatus }>(
+        '/api/v1/auth/password',
+        {
+          method: 'PUT',
+          body: JSON.stringify(req),
+        },
+      )
+      if (res.status) {
+        set({ authStatus: res.status })
+      }
+      get().pushToast(
+        req.action === 'reset-random' ? am.switchedRandomToast : am.fixedSavedToast,
+        'success',
+      )
+      return { ok: true, new_password: res.new_password }
+    } catch (e) {
+      const msg = (e as Error).message
+      get().pushToast(msg, 'destructive')
+      return { ok: false, error: msg }
+    }
+  },
+
+  exportBillingCSV: async () => {
+    try {
+      const token = get().authToken
+      const headers: Record<string, string> = {}
+      if (token) {
+        headers.Authorization = `Bearer ${token}`
+      }
+      const res = await fetch(apiUrl('/api/v1/billing/export'), { headers })
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status}`)
+      }
+      const blob = await res.blob()
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = `phantomrelay-billing-${new Date().toISOString().slice(0, 10)}.csv`
+      document.body.appendChild(a)
+      a.click()
+      a.remove()
+      URL.revokeObjectURL(url)
+    } catch (e) {
       get().pushToast((e as Error).message, 'destructive')
     }
   },

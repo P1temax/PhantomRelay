@@ -11,7 +11,6 @@ import {
   TrendingUp,
   Wallet,
 } from 'lucide-react'
-import { apiUrl } from '@/lib/env'
 import { getBillingMessages } from '@/lib/billingI18n'
 import { cn, formatBytes, formatDateTimeShort, formatUptime } from '@/lib/utils'
 import { useI18n, usePhantomRelayStore } from '@/store/usePhantomRelayStore'
@@ -32,6 +31,7 @@ export function BillingView() {
     updateBillingBudget,
     clearBillingHistory,
     syncCloudBilling,
+    exportBillingCSV,
   } = usePhantomRelayStore()
   const { resolvedLanguage } = useI18n()
   const bm = getBillingMessages(resolvedLanguage)
@@ -76,7 +76,7 @@ export function BillingView() {
   }
 
   const handleExportCSV = () => {
-    window.open(apiUrl('/api/v1/billing/export'), '_blank')
+    void exportBillingCSV()
   }
 
   const filteredRecords = useMemo(() => {

@@ -20,8 +20,18 @@ type ProvisionRequest struct {
 	UoT           bool
 	MirrorURL     string
 	LocalPublicIP string
+	AllowedCIDRs  []string
 	AutoReleaseAt time.Time
 	PoolName      string
+}
+
+// EffectiveCIDRs returns the normalized set of desired ingress CIDRs for this provision request,
+// preferring AllowedCIDRs and falling back to LocalPublicIP (ignoring loopback/private IPs).
+func (r ProvisionRequest) EffectiveCIDRs() []string {
+	if len(r.AllowedCIDRs) > 0 {
+		return BuildDesiredCIDRs("", "", "", false, r.AllowedCIDRs)
+	}
+	return BuildDesiredCIDRs(r.LocalPublicIP, "", "", false, nil)
 }
 
 type ProvisionResult struct {
@@ -121,6 +131,13 @@ type BillingFetcher interface {
 // unattached/idle EIPs tagged managed-by=phantomrelay so no idle EIP leaks occur.
 type OrphanEIPReaper interface {
 	ReapOrphanEIPs(ctx context.Context, acc model.CloudAccount) (int, error)
+}
+
+// SecurityGroupCIDRSyncer is an optional interface implemented by cloud providers to
+// declaratively reconcile all PhantomRelay-managed ingress rules (IPv4 + IPv6 CIDRs)
+// without touching any user-managed rules in the same security group.
+type SecurityGroupCIDRSyncer interface {
+	SyncSecurityGroupCIDRs(ctx context.Context, acc model.CloudAccount, region string, desiredCIDRs []string) error
 }
 
 // DefaultUSDToCNY is used to normalize USD-denominated AWS quotes/bills into CNY.

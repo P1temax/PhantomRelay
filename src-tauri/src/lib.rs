@@ -16,6 +16,98 @@ const SIDECAR_GW_ADDR: &str = "127.0.0.1:1080";
 struct SidecarState {
     child: Mutex<Option<Child>>,
     elevated: AtomicBool,
+    exit_confirmed: AtomicBool,
+    internal_token: String,
+}
+
+fn generate_internal_token() -> String {
+    use std::io::Read;
+    let mut bytes = [0u8; 24];
+    let mut ok = false;
+    #[cfg(unix)]
+    {
+        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+            if f.read_exact(&mut bytes).is_ok() {
+                ok = true;
+            }
+        }
+    }
+    if !ok {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let pid = std::process::id() as u128;
+        let seed = nanos ^ (pid << 64);
+        for (i, b) in bytes.iter_mut().enumerate() {
+            *b = ((seed >> ((i % 16) * 8)) as u8).wrapping_add((i as u8).wrapping_mul(37));
+        }
+    }
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn default_data_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    let home = std::env::var_os("USERPROFILE").map(PathBuf::from);
+    #[cfg(not(target_os = "windows"))]
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    home.unwrap_or_else(|| PathBuf::from(".")).join(".phantomrelay")
+}
+
+fn copy_startup_password_to_clipboard() {
+    let pw_file = default_data_dir().join("ui_password.txt");
+    match std::fs::read_to_string(&pw_file) {
+        Ok(raw) => {
+            let pw = raw.trim();
+            if pw.is_empty() {
+                return;
+            }
+            #[cfg(target_os = "macos")]
+            {
+                use std::io::Write;
+                if let Ok(mut child) = Command::new("pbcopy").stdin(Stdio::piped()).spawn() {
+                    if let Some(mut stdin) = child.stdin.take() {
+                        let _ = stdin.write_all(pw.as_bytes());
+                    }
+                    let _ = child.wait();
+                }
+                let _ = Command::new("osascript")
+                    .args(["-e", "display notification \"已复制控制台启动密码到剪贴板\" with title \"PhantomRelay\""])
+                    .spawn();
+            }
+            #[cfg(target_os = "linux")]
+            {
+                use std::io::Write;
+                if let Ok(mut child) = Command::new("xclip").args(["-selection", "clipboard"]).stdin(Stdio::piped()).spawn() {
+                    if let Some(mut stdin) = child.stdin.take() {
+                        let _ = stdin.write_all(pw.as_bytes());
+                    }
+                    let _ = child.wait();
+                }
+            }
+            #[cfg(target_os = "windows")]
+            {
+                use std::io::Write;
+                if let Ok(mut child) = Command::new("clip").stdin(Stdio::piped()).spawn() {
+                    if let Some(mut stdin) = child.stdin.take() {
+                        let _ = stdin.write_all(pw.as_bytes());
+                    }
+                    let _ = child.wait();
+                }
+            }
+        }
+        Err(_) => {
+            #[cfg(target_os = "macos")]
+            {
+                let _ = Command::new("osascript")
+                    .args([
+                        "-e",
+                        "display dialog \"当前已设为固定密码模式，数据目录下无随机启动密码文件。\\n\\n如忘记密码，可在终端执行：\\nphantomrelay --reset-ui-password\" with title \"PhantomRelay 控制台密码\" buttons {\"知道了\"} default button \"知道了\"",
+                    ])
+                    .spawn();
+            }
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -74,7 +166,103 @@ fn resolve_sidecar_binary() -> Result<PathBuf, String> {
     Err("未找到 phantomrelay Go 核心引擎二进制，请先执行 `make tauri-sidecar`".into())
 }
 
-fn request_graceful_http_shutdown() {
+fn query_running_cloud_nodes(internal_token: &str) -> usize {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::time::Duration;
+
+    let Ok(addr) = SIDECAR_UI_ADDR.parse() else {
+        return 0;
+    };
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(250)) else {
+        return 0;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(400)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
+    let req = format!(
+        "GET /api/v1/snapshot HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Internal-Token: {internal_token}\r\nConnection: close\r\n\r\n"
+    );
+    if stream.write_all(req.as_bytes()).is_err() {
+        return 0;
+    }
+    let mut raw = String::new();
+    let _ = stream.read_to_string(&mut raw);
+    let Some((_, body)) = raw.split_once("\r\n\r\n") else {
+        return 0;
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(body) else {
+        return 0;
+    };
+    let Some(nodes) = val.get("nodes").and_then(|v| v.as_array()) else {
+        return 0;
+    };
+    nodes
+        .iter()
+        .filter(|n| {
+            let prov = n.get("provider").and_then(|v| v.as_str()).unwrap_or("");
+            let st = n.get("status").and_then(|v| v.as_str()).unwrap_or("");
+            prov != "local-sim" && st != "destroyed" && st != "failed"
+        })
+        .count()
+}
+
+fn trigger_emergency_destroy_all(internal_token: &str) {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::time::Duration;
+
+    let Ok(addr) = SIDECAR_UI_ADDR.parse() else {
+        return;
+    };
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(500)) else {
+        return;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(25)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    let req = format!(
+        "POST /api/v1/pool/emergency-destroy HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Internal-Token: {internal_token}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    );
+    if stream.write_all(req.as_bytes()).is_ok() {
+        let mut buf = [0u8; 512];
+        let _ = stream.read(&mut buf);
+    }
+}
+
+/// Returns true if app should proceed with exit, false to cancel exit.
+fn confirm_exit_if_cloud_nodes_active(internal_token: &str) -> bool {
+    let count = query_running_cloud_nodes(internal_token);
+    if count == 0 {
+        return true;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let script = format!(
+            "button returned of (display dialog \"检测到仍有 {} 台云主机正在计费运行。\\n\\n是否先销毁全部云主机并释放 EIP 再退出 PhantomRelay？\" with title \"PhantomRelay 退出确认\" buttons {{\"取消\", \"仅退出\", \"销毁并退出\"}} default button \"销毁并退出\" cancel button \"取消\" with icon caution)",
+            count
+        );
+        match Command::new("osascript").args(["-e", &script]).output() {
+            Ok(out) if out.status.success() => {
+                let choice = String::from_utf8_lossy(&out.stdout);
+                if choice.contains("销毁并退出") {
+                    trigger_emergency_destroy_all(internal_token);
+                    return true;
+                }
+                if choice.contains("仅退出") {
+                    return true;
+                }
+                return false;
+            }
+            _ => return false,
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = count;
+        true
+    }
+}
+
+fn request_graceful_http_shutdown(internal_token: &str) {
     use std::io::Write;
     use std::net::TcpStream;
     use std::time::Duration;
@@ -83,16 +271,17 @@ fn request_graceful_http_shutdown() {
         Duration::from_millis(400),
     ) {
         let _ = stream.set_write_timeout(Some(Duration::from_millis(400)));
-        let _ = stream.write_all(
-            b"POST /api/v1/system/shutdown HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        let req = format!(
+            "POST /api/v1/system/shutdown HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Internal-Token: {internal_token}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
         );
+        let _ = stream.write_all(req.as_bytes());
         std::thread::sleep(Duration::from_millis(250));
     }
 }
 
 fn stop_sidecar_inner(state: &SidecarState) {
     // Ask running sidecar (including elevated root/Administrator TUN sidecars) to cleanly tear down TUN routes and exit
-    request_graceful_http_shutdown();
+    request_graceful_http_shutdown(&state.internal_token);
 
     if let Ok(mut guard) = state.child.lock() {
         if let Some(mut child) = guard.take() {
@@ -125,8 +314,10 @@ fn wait_sidecar_ready(child: &mut Child) {
 fn spawn_normal_sidecar(state: &SidecarState) -> Result<(), String> {
     stop_sidecar_inner(state);
     let bin = resolve_sidecar_binary()?;
+    let data_dir = default_data_dir().to_string_lossy().to_string();
     let mut child = Command::new(&bin)
-        .args(["--ui", SIDECAR_UI_ADDR, "--no-browser"])
+        .args(["--ui", SIDECAR_UI_ADDR, "--data", &data_dir, "--no-browser"])
+        .env("PHANTOMRELAY_INTERNAL_TOKEN", &state.internal_token)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -187,13 +378,17 @@ fn get_sidecar_status(state: State<'_, SidecarState>) -> SidecarStatus {
 fn restart_sidecar_elevated(state: State<'_, SidecarState>) -> Result<SidecarStatus, String> {
     let bin = resolve_sidecar_binary()?;
     let bin_str = bin.to_string_lossy().to_string();
+    let data_dir = default_data_dir().to_string_lossy().to_string();
+    let internal_tok = state.internal_token.clone();
     stop_sidecar_inner(&state);
 
     #[cfg(target_os = "macos")]
     {
-        let escaped = bin_str.replace('\'', "'\\''");
+        let escaped_bin = bin_str.replace('\'', "'\\''");
+        let escaped_data = data_dir.replace('\'', "'\\''");
+        let escaped_tok = internal_tok.replace('\'', "'\\''");
         let shell_cmd = format!(
-            "nohup '{escaped}' --ui {SIDECAR_UI_ADDR} --no-browser --tun >/tmp/phantomrelay-tun.log 2>&1 &"
+            "PHANTOMRELAY_INTERNAL_TOKEN='{escaped_tok}' nohup '{escaped_bin}' --ui {SIDECAR_UI_ADDR} --data '{escaped_data}' --no-browser --tun >/tmp/phantomrelay-tun.log 2>&1 &"
         );
         let script = format!(
             "do shell script \"{}\" with administrator privileges",
@@ -211,8 +406,9 @@ fn restart_sidecar_elevated(state: State<'_, SidecarState>) -> Result<SidecarSta
 
     #[cfg(target_os = "linux")]
     {
+        let env_arg = format!("PHANTOMRELAY_INTERNAL_TOKEN={internal_tok}");
         let status = Command::new("pkexec")
-            .args([&bin_str, "--ui", SIDECAR_UI_ADDR, "--no-browser", "--tun"])
+            .args(["env", &env_arg, &bin_str, "--ui", SIDECAR_UI_ADDR, "--data", &data_dir, "--no-browser", "--tun"])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn();
@@ -225,8 +421,10 @@ fn restart_sidecar_elevated(state: State<'_, SidecarState>) -> Result<SidecarSta
     #[cfg(target_os = "windows")]
     {
         let ps_args = format!(
-            "Start-Process -FilePath '{}' -ArgumentList '--ui {SIDECAR_UI_ADDR} --no-browser --tun' -Verb RunAs -WindowStyle Hidden",
-            bin_str.replace('\'', "''")
+            "$env:PHANTOMRELAY_INTERNAL_TOKEN='{}'; Start-Process -FilePath '{}' -ArgumentList '--ui {SIDECAR_UI_ADDR} --data \"{}\" --no-browser --tun' -Verb RunAs -WindowStyle Hidden",
+            internal_tok.replace('\'', "''"),
+            bin_str.replace('\'', "''"),
+            data_dir.replace('"', "`\"")
         );
         let status = Command::new("powershell")
             .args(["-NoProfile", "-Command", &ps_args])
@@ -249,8 +447,9 @@ fn restart_sidecar_elevated(state: State<'_, SidecarState>) -> Result<SidecarSta
 
 fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let show_item = MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>)?;
+    let copy_pw_item = MenuItem::with_id(app, "copy_password", "复制启动密码", true, None::<&str>)?;
     let quit_item = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&show_item, &quit_item])?;
+    let menu = Menu::with_items(app, &[&show_item, &copy_pw_item, &quit_item])?;
 
     let mut builder = TrayIconBuilder::new()
         .menu(&menu)
@@ -279,6 +478,9 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                     let _ = win.set_focus();
                 }
             }
+            "copy_password" => {
+                copy_startup_password_to_clipboard();
+            }
             "quit" => {
                 app.exit(0);
             }
@@ -301,6 +503,8 @@ pub fn run() {
         .manage(SidecarState {
             child: Mutex::new(None),
             elevated: AtomicBool::new(false),
+            exit_confirmed: AtomicBool::new(false),
+            internal_token: generate_internal_token(),
         })
         .invoke_handler(tauri::generate_handler![
             get_sidecar_status,
@@ -338,6 +542,16 @@ pub fn run() {
                     let _ = win.unminimize();
                     let _ = win.show();
                     let _ = win.set_focus();
+                }
+            }
+        }
+        RunEvent::ExitRequested { api, .. } => {
+            let state = app_handle.state::<SidecarState>();
+            if !state.exit_confirmed.load(Ordering::SeqCst) {
+                if confirm_exit_if_cloud_nodes_active(&state.internal_token) {
+                    state.exit_confirmed.store(true, Ordering::SeqCst);
+                } else {
+                    api.prevent_exit();
                 }
             }
         }

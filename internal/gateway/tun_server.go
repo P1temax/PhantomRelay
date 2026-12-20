@@ -538,7 +538,7 @@ func (m *TUNManager) NewPacketConnection(ctx context.Context, conn N.PacketConn,
 			n, wErr := remotePConn.WriteTo(b.Bytes(), dest)
 			b.Release()
 			if wErr != nil {
-				slot.ErrorsCount.Add(1)
+				slot.RecordFailure()
 				return
 			}
 			slot.BytesTx.Add(int64(n))
