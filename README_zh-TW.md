@@ -57,7 +57,7 @@ flowchart TD
   E3 -- 成功 --> E4["4. 重新掛回 OutboundPool，重設下次輪換計時"]
   E3 -- 失敗/觸發配額上限 --> F1
 
-  Decide -- "否 · 零空窗兜底路徑 (N = 1 / recreate-vm)" --> F1["1. Surge+1 先建替代新機 (繼承舊節點 Priority 槽位)"]
+  Decide -- "否 · 零空窗兜底路徑 (N = 1 / recreate-vm)" --> F1["1. Surge+1 先建替代新機 (繼承舊節點 Region & Priority 槽位)"]
   F1 --> F2["2. 等待新機 sing-box 探活就緒並接管路由"]
   F2 -- 失敗 --> F3["清理失敗新機，保留舊機繼續服務 (安全回滾)"]
   F2 -- 成功 --> F4["3. 舊機進入 Draining，排空 TCP / UDP 連線後徹底銷毀"]
@@ -71,7 +71,7 @@ flowchart TD
   1. **完整 TCP + UDP 優雅排空 & 單節點手動換 IP 防斷流**：HTTP / HTTPS / SOCKS5 TCP、SOCKS5 UDP 與 TUN TCP/UDP 均計入節點 `ActiveConns`，節點進入 `Draining` 後不再接收新請求，等待存量短連線自然結束後再切換或銷毀（超過 `RotationDrainTimeoutSec` 上限的超長連線才會強制斷開並由用戶端重連新節點）；**手動「換 IP / 封禁換血」**在僅剩 1 台活躍節點時同樣自動走 `Surge+1` 先建後毀，多節點時先優雅排空再換 EIP。
   2. **先探活再入池（Readiness Gate）**：新建雲主機與 EIP 熱換後的新 IP 必須先通過 TCP 連接埠探活就緒後才會掛入 `OutboundPool` 參與調度，`StatusChecking` 階段絕不承接線上流量。
   3. **TCP 延遲交握校驗 + UDP 故障轉移與自癒**：`dialTCPWithFailover` 在回傳給用戶端前主動刷出 `sing-box`/`smux` 延遲交握以精準辨識失效節點並自動切換重試 1 次；SOCKS5 UDP 與 TUN UDP 同樣支援建連 failover 重試及失效工作階段自動驅逐重建。
-  4. **槽位地域與優先權雙繼承 & Reconciler / Reaper 防誤操作**：新增節點支援在介面或 API (`POST /api/v1/nodes`) 由使用者明確指定目標地域與雲帳號；先建後毀輪換、故障熔斷補位及手動重建的新節點均嚴格繼承舊節點的 `Region` 與 `Priority`；`Reconciler` 同時識別臨時 `Surge` 與原地 `Swapping` 節點防止誤擴縮容，`Reaper` 保護正在 `Draining` 的節點不被提前回收。
+  4. **槽位地域與優先權雙繼承 & Reconciler / Reaper 防誤操作**：節點池統一透過 **「新增節點」** 或 `POST /api/v1/nodes` 由使用者明確指定目標地域與雲帳號；單節點刪除可選 **「移除節點（規模 -1，`/api/v1/nodes/{id}?shrink=true`）」** 或 **「同地域銷毀重建（`?shrink=false`）」**；先建後毀輪換、故障熔斷補位及手動重建的新節點均嚴格繼承舊節點的 `Region` 與 `Priority`；`Reconciler` 同時識別臨時 `Surge` 與原地 `Swapping` 節點防止誤擴縮容，`Reaper` 保護正在 `Draining` 的節點不被提前回收。
 
 ---
 
@@ -196,9 +196,11 @@ docker run --rm -e HTTP_PROXY="http://host.docker.internal:1080" \
   -e HTTPS_PROXY="http://host.docker.internal:1080" \
   curlimages/curl -s https://myip.ipip.net/s
 
-# 5. 無頭 CLI / REST API 腳本控制（擴縮容、查看節點、一鍵銷毀）
-curl -X POST http://127.0.0.1:8080/api/v1/pool/scale -d '{"desired_replicas":5}'
+# 5. 無頭 CLI / REST API 腳本控制（依地域新增節點、移除縮容、查看節點、一鍵銷毀）
+curl -X POST http://127.0.0.1:8080/api/v1/nodes -d '{"region":"ap-guangzhou","count":4}'
+curl -X POST http://127.0.0.1:8080/api/v1/nodes -d '{"region":"ap-shanghai","count":1}'
 curl http://127.0.0.1:8080/api/v1/nodes
+curl -X DELETE "http://127.0.0.1:8080/api/v1/nodes/<NODE_ID>?shrink=true"
 curl -X POST http://127.0.0.1:8080/api/v1/pool/emergency-destroy
 
 # 6. 執行單元測試與端到端閘道測試

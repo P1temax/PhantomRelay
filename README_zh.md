@@ -57,7 +57,7 @@ flowchart TD
   E3 -- 成功 --> E4["4. 重新挂回 OutboundPool，重置下次轮换计时"]
   E3 -- 失败/触发配额上限 --> F1
 
-  Decide -- "否 · 零空窗兜底路径 (N = 1 / recreate-vm)" --> F1["1. Surge+1 先建替代新机 (继承旧节点 Priority 槽位)"]
+  Decide -- "否 · 零空窗兜底路径 (N = 1 / recreate-vm)" --> F1["1. Surge+1 先建替代新机 (继承旧节点 Region & Priority 槽位)"]
   F1 --> F2["2. 等待新机 sing-box 探活就绪并接管路由"]
   F2 -- 失败 --> F3["清理失败新机，保留旧机继续服务 (安全回滚)"]
   F2 -- 成功 --> F4["3. 旧机进入 Draining，排空 TCP / UDP 连接后彻底销毁"]
@@ -71,7 +71,7 @@ flowchart TD
   1. **完整 TCP + UDP 优雅排空 & 单节点手动换 IP 防断流**：HTTP / HTTPS / SOCKS5 TCP、SOCKS5 UDP 与 TUN TCP/UDP 均计入节点 `ActiveConns`，节点进入 `Draining` 后不再接收新请求，等待存量短连接自然结束后再切换或销毁（超过 `RotationDrainTimeoutSec` 上限的超长连接才会强制断开并由客户端重连新节点）；**手动「换 IP / 封禁换血」**在仅剩 1 台活跃节点时同样自动走 `Surge+1` 先建后毁，多节点时先优雅排空再换 EIP。
   2. **先探活再入池（Readiness Gate）**：新建云主机与 EIP 热换后的新 IP 必须先通过 TCP 端口探活就绪后才会挂入 `OutboundPool` 参与调度，`StatusChecking` 阶段绝不承接线上流量。
   3. **TCP 懒握手校验 + UDP 故障转移与自愈**：`dialTCPWithFailover` 在向客户端返回前主动刷出 `sing-box`/`smux` 延迟握手以精准识别失效节点并自动切节点重试 1 次；SOCKS5 UDP 与 TUN UDP 同样支持建连 failover 重试及失效会话自动驱逐重建。
-  4. **槽位地域与优先级双继承 & Reconciler / Reaper 防误操作**：新增节点支持在界面或 API (`POST /api/v1/nodes`) 由用户显式指定目标地域与云账号；先建后毁轮换、故障熔断补位及手动重建的新节点均严格继承旧节点的 `Region` 与 `Priority`（例如原有广州节点替换仍为广州，新增上海节点替换仍为上海）；`Reconciler` 同时识别临时 `Surge` 与原地 `Swapping` 节点避免误扩缩容，`Reaper` 保护正在 `Draining` 的节点不被提前回收。
+  4. **槽位地域与优先级双继承 & Reconciler / Reaper 防误操作**：节点池统一通过 **「新增节点」** 或 `POST /api/v1/nodes` 由用户显式指定目标地域与云账号；单节点删除可选 **「移除节点（规模 -1，`/api/v1/nodes/{id}?shrink=true`）」** 或 **「同地域销毁重建（`?shrink=false`）」**；先建后毁轮换、故障熔断补位及手动重建的新节点均严格继承旧节点的 `Region` 与 `Priority`（例如原有广州节点替换仍为广州，新增上海节点替换仍为上海）；`Reconciler` 同时识别临时 `Surge` 与原地 `Swapping` 节点避免误扩缩容，`Reaper` 保护正在 `Draining` 的节点不被提前回收。
 
 ---
 
@@ -196,9 +196,11 @@ docker run --rm -e HTTP_PROXY="http://host.docker.internal:1080" \
   -e HTTPS_PROXY="http://host.docker.internal:1080" \
   curlimages/curl -s https://myip.ipip.net/s
 
-# 5. 无头 CLI / REST API 脚本控制（扩缩容、查看节点、一键销毁）
-curl -X POST http://127.0.0.1:8080/api/v1/pool/scale -d '{"desired_replicas":5}'
+# 5. 无头 CLI / REST API 脚本控制（按地域新增节点、移除缩容、查看节点、一键销毁）
+curl -X POST http://127.0.0.1:8080/api/v1/nodes -d '{"region":"ap-guangzhou","count":4}'
+curl -X POST http://127.0.0.1:8080/api/v1/nodes -d '{"region":"ap-shanghai","count":1}'
 curl http://127.0.0.1:8080/api/v1/nodes
+curl -X DELETE "http://127.0.0.1:8080/api/v1/nodes/<NODE_ID>?shrink=true"
 curl -X POST http://127.0.0.1:8080/api/v1/pool/emergency-destroy
 
 # 6. 运行单元测试与端到端网关测试

@@ -57,7 +57,7 @@ flowchart TD
   E3 -- 성공 --> E4["4. OutboundPool 재연결 및 다음 로테이션 예약"]
   E3 -- 실패 / 할당량 초과 --> F1
 
-  Decide -- "아니오 · 무중단 폴백 경로 (N = 1 / recreate-vm)" --> F1["1. Surge+1 대체 VM 선생성 (기존 노드 Priority 상속)"]
+  Decide -- "아니오 · 무중단 폴백 경로 (N = 1 / recreate-vm)" --> F1["1. Surge+1 대체 VM 선생성 (기존 노드 Region & Priority 상속)"]
   F1 --> F2["2. 신규 VM sing-box 준비 확인 후 OutboundPool 연결"]
   F2 -- 실패 --> F3["실패 VM 정리 및 기존 노드 유지 (안전 롤백)"]
   F2 -- 성공 --> F4["3. 기존 노드 TCP / UDP 드레인 후 완전 삭제"]
@@ -71,7 +71,7 @@ flowchart TD
   1. **완전한 TCP + UDP 그레이스풀 드레인 & 단일 노드 수동 교체 보호**: HTTP / HTTPS / SOCKS5 TCP, SOCKS5 UDP, TUN TCP/UDP 세션을 모두 `ActiveConns`로 추적하여 드레인 중 기존 단기 연결이 자연 종료될 때까지 대기합니다. 수동 **IP 교체 / 차단 로테이션**도 활성 노드가 1대뿐일 때는 자동으로 `Surge+1` Make-Before-Break를 사용하며, 다중 노드에서는 드레인 후 EIP를 교체합니다.
   2. **준비 확인 후 라우팅 편입(Readiness Gate)**: 신규 VM과 EIP 교체 후 새 IP는 TCP 포트 준비 확인을 통과한 뒤에만 `OutboundPool`에 노출되므로 미준비 `StatusChecking` 노드로 트래픽이 유입되지 않습니다.
   3. **TCP 지연 핸드셰이크 검증 및 UDP 페일오버**: `dialTCPWithFailover`가 반환 전에 `sing-box`/`smux` 지연 핸드셰이크를 즉시 플러시해 장애 노드를 정확히 감지하고 다른 노드로 자동 재시도하며, SOCKS5 UDP와 TUN UDP 역시 페일오버 재시도 및 만료 세션 자동 정리를 지원합니다.
-  4. **리전 고정 및 Priority 슬롯 상속 + Reconciler / Reaper 보호**: 신규 노드는 UI 또는 `POST /api/v1/nodes`에서 대상 리전과 클라우드 계정을 직접 지정할 수 있으며, 예약 로테이션·장애 자동 복구·수동 교체 시 대체 VM이 기존 노드의 `Region`과 `Priority`를 그대로 상속합니다. `Reconciler`는 임시 `Surge` 및 `Swapping` 노드를 인식해 오스케일링을 방지하며 `Reaper`는 `Draining` 노드를 오삭제로부터 보호합니다.
+  4. **리전 고정 및 Priority 슬롯 상속 + Reconciler / Reaper 보호**: 노드는 **「노드 추가」** 또는 `POST /api/v1/nodes`에서 대상 리전과 클라우드 계정을 직접 지정하여 추가하며, 개별 삭제 시 **「제거 및 축소 (-1, `DELETE /api/v1/nodes/{id}?shrink=true`)」** 또는 **「동일 리전 재구축 (`?shrink=false`)」**을 선택할 수 있습니다. 예약 로테이션·장애 자동 복구·수동 교체 시 대체 VM이 기존 노드의 `Region`과 `Priority`를 그대로 상속하며, `Reconciler`는 임시 `Surge` 및 `Swapping` 노드를 인식해 오스케일링을 방지하고 `Reaper`는 `Draining` 노드를 오삭제로부터 보호합니다.
 
 ---
 
@@ -196,9 +196,11 @@ docker run --rm -e HTTP_PROXY="http://host.docker.internal:1080" \
   -e HTTPS_PROXY="http://host.docker.internal:1080" \
   curlimages/curl -s https://myip.ipip.net/s
 
-# 5. 헤드리스 CLI / REST API 자동화 (스케일링, 노드 목록, 긴급 삭제)
-curl -X POST http://127.0.0.1:8080/api/v1/pool/scale -d '{"desired_replicas":5}'
+# 5. 헤드리스 CLI / REST API 자동화 (리전 지정 추가, 제거 및 축소, 목록 조회, 긴급 삭제)
+curl -X POST http://127.0.0.1:8080/api/v1/nodes -d '{"region":"ap-guangzhou","count":4}'
+curl -X POST http://127.0.0.1:8080/api/v1/nodes -d '{"region":"ap-shanghai","count":1}'
 curl http://127.0.0.1:8080/api/v1/nodes
+curl -X DELETE "http://127.0.0.1:8080/api/v1/nodes/<NODE_ID>?shrink=true"
 curl -X POST http://127.0.0.1:8080/api/v1/pool/emergency-destroy
 
 # 6. 유닛 및 통합 테스트 실행

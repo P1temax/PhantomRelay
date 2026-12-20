@@ -57,7 +57,7 @@ flowchart TD
   E3 -- Success --> E4["4. Re-Attach to OutboundPool & Schedule Next Rotation"]
   E3 -- Failed / Quota Hit --> F1
 
-  Decide -- "No · Zero-Gap Path (N = 1 / recreate-vm)" --> F1["1. Surge+1 Provision Replacement VM (Inherits Old Priority Slot)"]
+  Decide -- "No · Zero-Gap Path (N = 1 / recreate-vm)" --> F1["1. Surge+1 Provision Replacement VM (Inherits Old Region & Priority Slot)"]
   F1 --> F2["2. Probe sing-box Readiness & Attach to OutboundPool"]
   F2 -- Failed --> F3["Clean Up Failed VM & Keep Old Node Serving (Safe Rollback)"]
   F2 -- Success --> F4["3. Drain Old Node TCP / UDP Flows & Terminate"]
@@ -71,7 +71,7 @@ flowchart TD
   1. **Full TCP + UDP Graceful Draining & Single-Node Manual Swap Protection**: HTTP/HTTPS/SOCKS5 TCP, SOCKS5 UDP, and TUN TCP/UDP sessions are all tracked in per-node `ActiveConns`. Draining nodes stop accepting new flows and wait for active short-lived connections to finish naturally (only long-lived flows exceeding `RotationDrainTimeoutSec` are closed for client reconnect). Manual **Swap IP / Ban-Rotate** also enforces `Surge+1` Make-Before-Break when only 1 active node exists, and drains cleanly before EIP swap when `N ≥ 2`.
   2. **Readiness-Gated Routing**: Newly provisioned VMs and freshly swapped EIPs must pass TCP port readiness probing **before** entering `OutboundPool`, ensuring unready `StatusChecking` nodes never receive live traffic.
   3. **TCP Lazy-Handshake & UDP Failover**: `dialTCPWithFailover` eagerly flushes `sing-box`/`smux` lazy handshakes before returning so dead or rotating nodes reliably trigger a 1-shot failover retry; SOCKS5 UDP and TUN UDP also perform failover retry and automatic eviction of stale rotated sessions.
-  4. **Region-Pinned & Priority Slot Inheritance + Reconciler / Reaper Safety**: New nodes can be explicitly provisioned into a user-selected region and cloud account via the UI or `POST /api/v1/nodes`; replacement VMs across scheduled rotations, fault auto-healing, and manual swaps strictly inherit both the retiring node's `Region` and `Priority`; `Reconciler` tracks both temporary `Surge` and in-place `Swapping` nodes to avoid premature scaling, and `Reaper` skips `Draining` nodes.
+  4. **Region-Pinned & Priority Slot Inheritance + Reconciler / Reaper Safety**: Nodes are explicitly added via **Add Node** or `POST /api/v1/nodes` with a user-selected target region and cloud account; deleting a node lets you choose **Remove & Shrink (-1, `DELETE /api/v1/nodes/{id}?shrink=true`)** or **Rebuild in Same Region (`?shrink=false`)**; replacement VMs across scheduled rotations, fault auto-healing, and manual swaps strictly inherit both the retiring node's `Region` and `Priority`; `Reconciler` tracks both temporary `Surge` and in-place `Swapping` nodes to avoid premature scaling, and `Reaper` skips `Draining` nodes.
 
 ---
 
@@ -196,9 +196,11 @@ docker run --rm -e HTTP_PROXY="http://host.docker.internal:1080" \
   -e HTTPS_PROXY="http://host.docker.internal:1080" \
   curlimages/curl -s https://myip.ipip.net/s
 
-# 5. Headless CLI / REST API automation (scale, list nodes, emergency destroy)
-curl -X POST http://127.0.0.1:8080/api/v1/pool/scale -d '{"desired_replicas":5}'
+# 5. Headless CLI / REST API automation (add region-pinned nodes, remove & shrink, list, emergency destroy)
+curl -X POST http://127.0.0.1:8080/api/v1/nodes -d '{"region":"ap-guangzhou","count":4}'
+curl -X POST http://127.0.0.1:8080/api/v1/nodes -d '{"region":"ap-shanghai","count":1}'
 curl http://127.0.0.1:8080/api/v1/nodes
+curl -X DELETE "http://127.0.0.1:8080/api/v1/nodes/<NODE_ID>?shrink=true"
 curl -X POST http://127.0.0.1:8080/api/v1/pool/emergency-destroy
 
 # 6. Run unit & integration tests

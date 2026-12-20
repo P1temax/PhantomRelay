@@ -57,7 +57,7 @@ flowchart TD
   E3 -- 成功 --> E4["4. OutboundPool に再接続し次回タイマーを設定"]
   E3 -- 失敗 / クォータ上限 --> F1
 
-  Decide -- "いいえ・無停止フォールバック (N = 1 / recreate-vm)" --> F1["1. Surge+1 で代替 VM を先行作成 (旧ノードの Priority を継承)"]
+  Decide -- "いいえ・無停止フォールバック (N = 1 / recreate-vm)" --> F1["1. Surge+1 で代替 VM を先行作成 (旧ノードの Region & Priority を継承)"]
   F1 --> F2["2. 新 VM の sing-box 起動を確認しトラフィックを切替"]
   F2 -- 失敗 --> F3["失敗 VM を破棄し旧ノードを継続稼働 (安全ロールバック)"]
   F2 -- 成功 --> F4["3. 旧ノードを Draining 後に完全破棄"]
@@ -71,7 +71,7 @@ flowchart TD
   1. **TCP + UDP グレースフル・ドレイン & 単一ノード手動切替保護**：HTTP / HTTPS / SOCKS5 TCP、SOCKS5 UDP、TUN TCP/UDP をすべて `ActiveConns` で追跡し、`Draining` 中は新規受付を停止して既存フローの完了を待機します。手動の **IP 切替 / ブロック時ローテーション** も、単一ノード時は自動で `Surge+1` Make-Before-Break を採用し、複数ノード時はドレイン後に EIP 切替を行います。
   2. **疎通確認後のプール投入（Readiness Gate）**：新規 VM や EIP 切替後の新 IP は TCP ポート疎通確認に合格してから `OutboundPool` に公開されるため、未準備の `StatusChecking` ノードへトラフィックが流れることはありません。
   3. **TCP 遅延ハンドシェイク検証 & UDP フェイルオーバー**：`dialTCPWithFailover` は返却前に `sing-box`/`smux` の遅延ハンドシェイクを即時フラッシュして障害ノードを検知し別ノードへ自動リトライします。SOCKS5 UDP・TUN UDP もフェイルオーバー再試行と古いセッションの自動回収に対応します。
-  4. **リージョン固定 & Priority 継承 + Reconciler / Reaper 保護**：新規ノードは UI または `POST /api/v1/nodes` で対象リージョンとアカウントを明示指定でき、定時交代・障害自動復旧・手動置換の代替 VM は旧ノードの `Region` と `Priority` を厳密に継承します。`Reconciler` は `Surge` / `Swapping` 中のノードを認識して誤った増減を防止、`Reaper` は `Draining` ノードを誤破棄から保護します。
+  4. **リージョン固定 & Priority 継承 + Reconciler / Reaper 保護**：ノード追加は **「ノード追加」** または `POST /api/v1/nodes` で対象リージョンとアカウントを明示指定でき、個別削除時は **「削除して縮小 (-1, `DELETE /api/v1/nodes/{id}?shrink=true`)」** と **「同一リージョンで再作成 (`?shrink=false`)」** を選択可能です。定時交代・障害自動復旧・手動置換の代替 VM は旧ノードの `Region` と `Priority` を厳密に継承し、`Reconciler` は `Surge` / `Swapping` 中のノードを認識して誤った増減を防止、`Reaper` は `Draining` ノードを誤破棄から保護します。
 
 ---
 
@@ -196,9 +196,11 @@ docker run --rm -e HTTP_PROXY="http://host.docker.internal:1080" \
   -e HTTPS_PROXY="http://host.docker.internal:1080" \
   curlimages/curl -s https://myip.ipip.net/s
 
-# 5. REST API による自動操作（スケール・ノード一覧・緊急破棄）
-curl -X POST http://127.0.0.1:8080/api/v1/pool/scale -d '{"desired_replicas":5}'
+# 5. REST API による自動操作（リージョン指定追加・削除縮小・一覧・緊急破棄）
+curl -X POST http://127.0.0.1:8080/api/v1/nodes -d '{"region":"ap-guangzhou","count":4}'
+curl -X POST http://127.0.0.1:8080/api/v1/nodes -d '{"region":"ap-shanghai","count":1}'
 curl http://127.0.0.1:8080/api/v1/nodes
+curl -X DELETE "http://127.0.0.1:8080/api/v1/nodes/<NODE_ID>?shrink=true"
 curl -X POST http://127.0.0.1:8080/api/v1/pool/emergency-destroy
 
 # 6. ユニットテスト・結合テストを実行
